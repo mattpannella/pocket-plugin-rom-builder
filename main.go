@@ -12,6 +12,7 @@ import (
 	"github.com/extism/go-pdk"
 
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/archive"
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/build/native"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/protocol"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/runner"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
@@ -99,7 +100,7 @@ func newRunner() *runner.Runner {
 		}
 	}
 	warn := func(s string) { println("    warning: " + s) }
-	return &runner.Runner{Cfg: cfg, HTTP: hostHTTP{}, Builder: newBuilder(warn), Log: println, Start: callStart}
+	return &runner.Runner{Cfg: cfg, HTTP: hostHTTP{}, Builder: native.Builder{Warn: warn}, Log: println, Start: callStart}
 }
 
 func saveState(st *runner.State) {

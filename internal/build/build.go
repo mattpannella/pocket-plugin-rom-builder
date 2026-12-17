@@ -1,5 +1,8 @@
-// Package build is the seam between the plugin and whatever assembles ROMs
-// (internal/build/native today; see newBuilder in builder.go to swap it).
+// Package build is the seam between the plugin and whatever assembles ROMs.
+// To use another assembler, wrap it in a type implementing Builder and set it
+// as the Runner's Builder in main.go. It must return the md5 taken before
+// patches, treat a missing part as an error, and fall back to a part's
+// embedded data only when the Source's error wraps ErrNotFound.
 package build
 
 import (
