@@ -14,22 +14,19 @@ var (
 	mounts = map[string]string{}
 )
 
-// Mount maps a mount name ("pocket", "host") to a real directory. Native
-// builds only, for tests and tools.
+// Mount maps a mount name to a real directory (native builds, for tests).
 func Mount(name, dir string) {
 	mu.Lock()
 	defer mu.Unlock()
 	mounts[name] = dir
 }
 
-// Unmount removes a mount.
 func Unmount(name string) {
 	mu.Lock()
 	defer mu.Unlock()
 	delete(mounts, name)
 }
 
-// Mounted reports whether the named mount exists.
 func Mounted(name string) bool {
 	mu.RLock()
 	defer mu.RUnlock()
@@ -48,7 +45,6 @@ func resolve(op, path string) (string, error) {
 	return filepath.Join(dir, filepath.FromSlash(rel)), nil
 }
 
-// Open opens path for reading (files and directories).
 func Open(path string) (*os.File, error) {
 	p, err := resolve("open", path)
 	if err != nil {
@@ -57,7 +53,6 @@ func Open(path string) (*os.File, error) {
 	return os.Open(p)
 }
 
-// Create creates or truncates path for writing.
 func Create(path string) (*os.File, error) {
 	p, err := resolve("open", path)
 	if err != nil {
@@ -74,7 +69,6 @@ func mkdir(path string) error {
 	return os.Mkdir(p, 0o755)
 }
 
-// Rename moves oldPath to newPath.
 func Rename(oldPath, newPath string) error {
 	o, err := resolve("rename", oldPath)
 	if err != nil {
@@ -87,7 +81,6 @@ func Rename(oldPath, newPath string) error {
 	return os.Rename(o, n)
 }
 
-// Remove deletes a file.
 func Remove(path string) error {
 	p, err := resolve("remove", path)
 	if err != nil {

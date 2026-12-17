@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,17 +18,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/build"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
 
 const folder = "MAME 0.260 ROMs (non-merged)/MAME 0.260 ROMs (non-merged)"
 
-// fakeArchive emulates the archive.org endpoints the client uses.
 type fakeArchive struct {
 	zips        map[string][]byte // zip name → bytes
 	noMembers   bool              // member fetches 404 (forces whole-zip downloads)
 	ignoreRange bool
+	always206   bool // answer 206 even without a Range header
 	log         []string
 }
 
@@ -40,9 +42,13 @@ func makeZip(t *testing.T, files map[string][]byte) []byte {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.Write(data)
+		if _, err := f.Write(data); err != nil {
+			t.Fatal(err)
+		}
 	}
-	w.Close()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
 	return buf.Bytes()
 }
 
@@ -54,6 +60,8 @@ func (f *fakeArchive) Get(u string, headers map[string]string) (Response, error)
 	}
 	p := pu.Path
 	switch {
+	case p == "/metadata/empty":
+		return Response{200, []byte("{}")}, nil // archive.org's answer for an item that doesn't exist
 	case p == "/metadata/"+DefaultItem:
 		var files []map[string]string
 		for name, data := range f.zips {
@@ -76,18 +84,28 @@ func (f *fakeArchive) Get(u string, headers map[string]string) (Response, error)
 			zr, _ := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 			for _, zf := range zr.File {
 				if zf.Name == member {
-					rc, _ := zf.Open()
-					var b bytes.Buffer
-					b.ReadFrom(rc)
-					return Response{200, b.Bytes()}, nil
+					rc, err := zf.Open()
+					if err != nil {
+						return Response{}, err
+					}
+					b, err := io.ReadAll(rc)
+					if err != nil {
+						return Response{}, err
+					}
+					return Response{200, b}, nil
 				}
 			}
 			// archive.org's real answer for a file that isn't in the zip
 			return Response{503, []byte("cmd: unzip -p 'x.zip' 'y' failed with exit status: 11")}, nil
 		}
+		if f.always206 && headers["Range"] == "" {
+			return Response{206, data}, nil
+		}
 		if rg := headers["Range"]; rg != "" && !f.ignoreRange {
 			var a, b int
-			fmt.Sscanf(rg, "bytes=%d-%d", &a, &b)
+			if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &a, &b); err != nil {
+				return Response{}, err
+			}
 			return Response{206, data[a : b+1]}, nil
 		}
 		return Response{200, data}, nil
@@ -278,7 +296,7 @@ func TestMergedStyleNames(t *testing.T) {
 type downHTTP struct{}
 
 func (downHTTP) Get(string, map[string]string) (Response, error) {
-	return Response{}, fmt.Errorf("connection refused")
+	return Response{}, errors.New("connection refused")
 }
 
 func TestChain(t *testing.T) {
@@ -302,7 +320,6 @@ func TestChain(t *testing.T) {
 		t.Errorf("want ErrNotFound, got %v", err)
 	}
 	// a network failure (after its retries) stops the chain instead of hiding behind later archives
-	noSleep := func(time.Duration) {}
 	_, err = Chain{{HTTP: downHTTP{}, Sleep: noSleep}, {HTTP: full}}.Fetch(part("g.zip", "a.bin", a))
 	if err == nil || errors.Is(err, ErrNotFound) {
 		t.Errorf("want a network error, got %v", err)
@@ -329,5 +346,80 @@ func TestChainKinds(t *testing.T) {
 	}
 	if re := ch.ForTypes([]string{"split"}).(Chain); re[0] != n || re[1] != m {
 		t.Errorf("ForTypes(split) changed the order")
+	}
+}
+
+func noSleep(time.Duration) {}
+
+func TestMissingItemIsSkipped(t *testing.T) {
+	for _, item := range []string{"nope", "empty"} { // 404, and 200 with "{}"
+		t.Run(item, func(t *testing.T) {
+			a, b := []byte("AAAA"), []byte("BB")
+			fa := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a, "b.bin": b})}}
+			var logs []string
+			logf := func(s string) { logs = append(logs, s) }
+			ch := Chain{{Item: item, HTTP: fa, Log: logf, Sleep: noSleep}, {HTTP: fa, Log: logf, Sleep: noSleep}}
+			for _, p := range []mra.Part{part("g.zip", "a.bin", a), part("g.zip", "b.bin", b)} {
+				if got, err := ch.Fetch(p); err != nil || len(got) == 0 {
+					t.Fatalf("%s: %q %v", p, got, err)
+				}
+			}
+			if n := fa.count("/metadata/" + item); n != 1 {
+				t.Errorf("the missing item's metadata was requested %d times, want 1", n)
+			}
+			warnings := 0
+			for _, l := range logs {
+				if strings.Contains(l, "warning") && strings.Contains(l, item) {
+					warnings++
+				}
+			}
+			if warnings != 1 {
+				t.Errorf("%d warnings about the item, want 1: %v", warnings, logs)
+			}
+		})
+	}
+}
+
+func TestZipTooBigIsNotDownloaded(t *testing.T) {
+	fa := &fakeArchive{}
+	c := &Client{HTTP: fa, index: map[string]entry{"big.zip": {Path: "big.zip", Size: maxZip + 1}}}
+	if err := c.downloadZip("big.zip"); err == nil || len(fa.log) != 0 {
+		t.Fatalf("err %v after %d requests, want an error and no requests", err, len(fa.log))
+	}
+}
+
+func TestUnknownSizeZipIsOneRequest(t *testing.T) {
+	data := makeZip(t, map[string][]byte{"a.bin": []byte("A")})
+	fa := &fakeArchive{zips: map[string][]byte{"g.zip": data}, always206: true}
+	c := &Client{HTTP: fa, index: map[string]entry{"g.zip": {Path: folder + "/g.zip"}}}
+	if err := c.downloadZip("g.zip"); err == nil || len(fa.log) != 1 {
+		t.Fatalf("err %v after %d requests, want an error after 1", err, len(fa.log))
+	}
+}
+
+func TestOversizedMemberIsRefused(t *testing.T) {
+	data := []byte("tiny")
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	f, err := w.CreateRaw(&zip.FileHeader{
+		Name: "a.bin", Method: zip.Store, CRC32: crc32.ChecksumIEEE(data),
+		CompressedSize64: uint64(len(data)), UncompressedSize64: build.MaxROM + 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{open: &openZip{name: zipKey("g.zip"), zr: zr}}
+	if b, ok := c.fromCachedZip("g.zip", part("g.zip", "a.bin", data), true); ok {
+		t.Fatalf("read %d bytes from a member claiming %d", len(b), build.MaxROM+1)
 	}
 }

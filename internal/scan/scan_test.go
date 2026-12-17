@@ -5,8 +5,10 @@ package scan
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
 
@@ -26,6 +28,16 @@ func card(t *testing.T, files map[string]string) {
 	t.Cleanup(func() { wfs.Unmount("pocket") })
 }
 
+func mountDir(t *testing.T) string {
+	t.Helper()
+	f, err := wfs.Open("pocket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	return f.Name()
+}
+
 func TestFind(t *testing.T) {
 	card(t, map[string]string{
 		"Assets/dkong/common/Donkey Kong.mra":           "",
@@ -37,9 +49,9 @@ func TestFind(t *testing.T) {
 		"Assets/galaga/common/Galaga.mra":               "",
 		"Assets/empty/README":                           "",
 	})
-	jobs, err := Find("pocket")
-	if err != nil {
-		t.Fatal(err)
+	jobs, unreadable, err := Find("pocket")
+	if err != nil || len(unreadable) != 0 {
+		t.Fatal(err, unreadable)
 	}
 	want := []Job{
 		{"pocket/Assets/dkong/common/Donkey Kong.mra", "dkong", "pocket/Assets/dkong/common"},
@@ -58,9 +70,49 @@ func TestFind(t *testing.T) {
 
 func TestFindWithoutAssets(t *testing.T) {
 	card(t, map[string]string{"README": ""})
-	jobs, err := Find("pocket")
+	jobs, _, err := Find("pocket")
 	if err != nil || len(jobs) != 0 {
 		t.Fatalf("got %v, %v", jobs, err)
+	}
+}
+
+func TestFindReportsUnreadableFolders(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can read any folder")
+	}
+	card(t, map[string]string{
+		"Assets/a/common/ok.mra":       "",
+		"Assets/a/common/locked/x.mra": "",
+	})
+	locked := filepath.Join(mountDir(t), "Assets", "a", "common", "locked")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	jobs, unreadable, err := Find("pocket")
+	if err != nil || len(jobs) != 1 || len(unreadable) != 1 || !strings.Contains(unreadable[0], "locked") {
+		t.Fatalf("jobs %v unreadable %v err %v", jobs, unreadable, err)
+	}
+}
+
+func TestROMName(t *testing.T) {
+	for _, c := range []struct{ set, mra, want string }{
+		{"dkong", "x/Donkey Kong.mra", "dkong.rom"},
+		{"galagao", "x/Galaga.mra", "galagao.rom"},
+		{"mspacman", "x.mra", "mspacman.rom"},     // 8: kept
+		{"spinlbrkj", "x.mra", "spinlrkj.rom"},    // >8: first 5 + last 3
+		{"", "x/Ms. Pac-Man.mra", "Ms__PMan.rom"}, // "Ms. PMan", first ' ' and first '.' replaced
+		{"a.b.c", "x.mra", "a_b.c.rom"},           // only the first '.'
+		{"x(1)", "x.mra", "x_1_.rom"},
+		{"x/./../y", "x.mra", "x___.._y.rom"}, // never a path: every slash goes
+		{`a\b\c`, "x.mra", "a_b_c.rom"},
+	} {
+		t.Run(c.want, func(t *testing.T) {
+			got := ROMName(&mra.MRA{SetName: c.set}, c.mra)
+			if got != c.want {
+				t.Errorf("ROMName(%q, %q) = %q, want %q", c.set, c.mra, got, c.want)
+			}
+		})
 	}
 }
 

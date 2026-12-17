@@ -1,6 +1,4 @@
-// Package archive fetches the files an MRA needs from a MAME ROM set hosted on
-// archive.org.
-//
+// Package archive fetches the files an MRA needs from MAME sets on archive.org.
 // For each part it tries, in order:
 //  1. the local cache (members by CRC, or a whole zip downloaded earlier);
 //  2. a member fetch: archive.org serves one file from inside a zip at
@@ -22,7 +20,7 @@ import (
 	"io"
 	"net/url"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +30,6 @@ import (
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
 
-// DefaultBase is archive.org.
 const DefaultBase = "https://archive.org"
 
 // DefaultItem is a non-merged MAME set: every zip holds all of its game's
@@ -45,21 +42,21 @@ const DefaultItem = "mame-0.260-roms-non-merged"
 // MRAs assume (clone files inside the parent's zip).
 var DefaultItems = []string{DefaultItem, "MAME_0.224_ROMs_merged"}
 
-// ErrNotFound is wrapped by Fetch errors that mean "this archive doesn't have
-// the file" (as opposed to a network failure).
-var ErrNotFound = errors.New("not found")
+var ErrNotFound = build.ErrNotFound
 
-// DefaultChunk is the Range size for whole-zip downloads; hosts buffer
-// responses in memory, so big files are fetched piecewise.
-const DefaultChunk = 8 << 20
+// defaultChunk is the Range size for whole-zip downloads: hosts buffer each
+// response in memory (Extism caps one at 50 MiB), so big files come in pieces.
+const defaultChunk = 8 << 20
 
-// Response is an HTTP response.
+// maxZip is the largest zip downloaded whole. Sets for FPGA-sized games are
+// far smaller; this keeps a wrong size in the metadata from exhausting memory.
+const maxZip = 1 << 30
+
 type Response struct {
 	Status int
 	Body   []byte
 }
 
-// HTTP performs GET requests (Extism's host HTTP in the plugin, net/http in tests).
 type HTTP interface {
 	Get(url string, headers map[string]string) (Response, error)
 }
@@ -69,7 +66,6 @@ type entry struct {
 	Size int64  `json:"size"`
 }
 
-// Stats counts network traffic, for the summary.
 type Stats struct {
 	Requests  int
 	Bytes     int64
@@ -77,21 +73,34 @@ type Stats struct {
 	WholeZips int
 }
 
-// Client resolves parts against one archive.org item.
+func (s *Stats) Add(o Stats) {
+	s.Requests += o.Requests
+	s.Bytes += o.Bytes
+	s.CacheHits += o.CacheHits
+	s.WholeZips += o.WholeZips
+}
+
+// Client fetches from one archive.org item.
 type Client struct {
-	Base  string // default DefaultBase
-	Item  string // default DefaultItem
-	Cache string // guest dir for the cache ("" keeps everything in memory)
+	Base  string
+	Item  string
+	Cache string // "" keeps everything in memory
 	HTTP  HTTP
 	Log   func(string)
-	Chunk int64 // default DefaultChunk
-	// Sleep waits between retries (default time.Sleep).
+	Chunk int64
 	Sleep func(time.Duration)
 
 	Stats Stats
 
-	index map[string]entry // lower-case zip file name → location
-	mem   map[string][]byte
+	index    map[string]entry // by lower-case zip name
+	indexErr error            // kept so a missing item is only asked about once
+	mem      map[string][]byte
+	open     *openZip // the zip read last, kept to serve its other parts
+}
+
+type openZip struct {
+	name string
+	zr   *zip.Reader
 }
 
 func (c *Client) base() string {
@@ -115,7 +124,7 @@ func (c *Client) log(format string, args ...any) {
 }
 
 // retryDelays are the waits before retrying a request archive.org refused for
-// load (429, 502-504) or that failed outright (timeout, dropped connection). It rate-limits bursts of small requests.
+// load (429, 502-504) or that failed outright (timeout, dropped connection).
 var retryDelays = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second}
 
 func (c *Client) get(u string, headers map[string]string) (Response, error) {
@@ -129,8 +138,10 @@ func (c *Client) get(u string, headers map[string]string) (Response, error) {
 		if err == nil {
 			c.Stats.Bytes += int64(len(r.Body))
 		}
-		// timeouts and dropped connections are retried like a busy server
-		busy := err != nil || ((r.Status == 429 || r.Status == 502 || r.Status == 503 || r.Status == 504) && !memberMissing(r))
+		// a failed request is retried like a busy server, where the HTTP client
+		// reports it; in the plugin the runtime ends the call instead
+		serverBusy := (r.Status == 429 || r.Status == 502 || r.Status == 503 || r.Status == 504) && !memberMissing(r)
+		busy := err != nil || serverBusy
 		if !busy || attempt >= len(retryDelays) {
 			return r, err
 		}
@@ -144,8 +155,6 @@ func (c *Client) get(u string, headers map[string]string) (Response, error) {
 		sleep(retryDelays[attempt])
 	}
 }
-
-// --- cache -----------------------------------------------------------------
 
 func (c *Client) cachePath(parts ...string) string {
 	return c.Cache + "/" + strings.Join(parts, "/")
@@ -173,10 +182,11 @@ func (c *Client) cacheWrite(key string, data []byte) {
 	}
 }
 
-// safe turns a zip or member name into one path segment.
+var unsafeChars = strings.NewReplacer(
+	"/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", `"`, "_", "<", "_", ">", "_", "|", "_")
+
 func safe(name string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", `"`, "_", "<", "_", ">", "_", "|", "_")
-	s := r.Replace(name)
+	s := unsafeChars.Replace(name)
 	if s == "." || s == ".." || s == "" {
 		s = "_" + s
 	}
@@ -192,13 +202,20 @@ func memberKey(zipName string, p mra.Part) string {
 
 func zipKey(zipName string) string { return "zips/" + safe(strings.ToLower(zipName)) }
 
-// --- index -----------------------------------------------------------------
-
-// LoadIndex reads the item's file list (cached after the first run).
+// LoadIndex treats an item that doesn't exist or holds no zips as having none
+// of the files (ErrNotFound), so a Chain moves on to the next archive.
 func (c *Client) LoadIndex() error {
-	if c.index != nil {
-		return nil
+	if c.index != nil || c.indexErr != nil {
+		return c.indexErr
 	}
+	c.indexErr = c.loadIndex()
+	if errors.Is(c.indexErr, ErrNotFound) {
+		c.log("    warning: %v; skipping it", c.indexErr)
+	}
+	return c.indexErr
+}
+
+func (c *Client) loadIndex() error {
 	if data, ok := c.cacheRead("index.json"); ok {
 		var idx map[string]entry
 		if json.Unmarshal(data, &idx) == nil && len(idx) > 0 {
@@ -211,12 +228,15 @@ func (c *Client) LoadIndex() error {
 	if err != nil {
 		return fmt.Errorf("could not reach archive.org: %w", err)
 	}
+	if r.Status == 404 {
+		return fmt.Errorf("archive.org has no item %s (check archive_items in config.json): %w", c.item(), ErrNotFound)
+	}
 	if r.Status != 200 {
 		return fmt.Errorf("archive.org returned %d for the item %s", r.Status, c.item())
 	}
 	idx, err := parseMetadata(r.Body)
 	if err != nil {
-		return fmt.Errorf("item %s: %w", c.item(), err)
+		return fmt.Errorf("archive.org item %s: %w", c.item(), err)
 	}
 	c.index = idx
 	if data, err := json.Marshal(idx); err == nil {
@@ -225,20 +245,22 @@ func (c *Client) LoadIndex() error {
 	return nil
 }
 
+type metaFile struct {
+	Name string `json:"name"`
+	Size string `json:"size"`
+}
+
 func parseMetadata(body []byte) (map[string]entry, error) {
 	var meta struct {
-		Files []struct {
-			Name string `json:"name"`
-			Size string `json:"size"`
-		} `json:"files"`
+		Files []metaFile `json:"files"`
 	}
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return nil, fmt.Errorf("unreadable metadata: %w", err)
 	}
 	idx := map[string]entry{}
-	// Prefer the shallowest path when a zip name appears more than once.
-	sort.SliceStable(meta.Files, func(i, j int) bool {
-		return strings.Count(meta.Files[i].Name, "/") < strings.Count(meta.Files[j].Name, "/")
+	// prefer the shallowest path when a zip name appears more than once
+	slices.SortStableFunc(meta.Files, func(a, b metaFile) int {
+		return strings.Count(a.Name, "/") - strings.Count(b.Name, "/")
 	})
 	for _, f := range meta.Files {
 		if !strings.EqualFold(path.Ext(f.Name), ".zip") {
@@ -252,7 +274,8 @@ func parseMetadata(body []byte) (map[string]entry, error) {
 		idx[key] = entry{Path: f.Name, Size: size}
 	}
 	if len(idx) == 0 {
-		return nil, fmt.Errorf("no zip files found (is it a MAME ROM set?)")
+		// archive.org answers 200 with "{}" for an item that doesn't exist
+		return nil, fmt.Errorf("no zip files found (check archive_items in config.json): %w", ErrNotFound)
 	}
 	return idx, nil
 }
@@ -269,21 +292,20 @@ func (c *Client) zipURL(e entry) string {
 	return c.base() + "/download/" + url.PathEscape(c.item()) + "/" + escapePath(e.Path)
 }
 
-// --- fetching --------------------------------------------------------------
-
-// Fetch returns the bytes of one part. It looks in the part's zips in order,
-// matching by CRC first and by name only when no zip has the CRC.
-//
-// A name written the merged-set way, "clone/file" (the clone's file kept in a
-// folder of the parent's zip), is first looked for as "file" in "clone.zip",
-// where non-merged and split sets keep it.
+// Fetch matches by CRC first and by name only when no zip has the CRC. A name
+// written the merged-set way, "clone/file", is first looked for as "file" in
+// "clone.zip", where non-merged and split sets keep it.
 func (c *Client) Fetch(p mra.Part) ([]byte, error) {
-	if dir, file, ok := strings.Cut(p.Name, "/"); ok && dir != "" && file != "" && !strings.Contains(file, "/") {
+	dir, file, ok := strings.Cut(p.Name, "/")
+	mergedName := ok && dir != "" && file != "" && !strings.Contains(file, "/")
+	if mergedName {
 		alt := p
 		alt.Zips, alt.Name = []string{dir + ".zip"}, file
-		if b, err := c.fetch(alt); err == nil {
+		b, err := c.fetch(alt)
+		if err == nil {
 			return b, nil
-		} else if !errors.Is(err, ErrNotFound) {
+		}
+		if !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
 	}
@@ -304,7 +326,6 @@ func (c *Client) fetch(p mra.Part) ([]byte, error) {
 		return nil, fmt.Errorf("%s: none of %s is in %s: %w", p.Name, strings.Join(p.Zips, ", "), c.item(), ErrNotFound)
 	}
 
-	// 1. cache
 	for _, z := range known {
 		if b, ok := c.cacheRead(memberKey(z, p)); ok && matches(b, p) {
 			c.Stats.CacheHits++
@@ -319,7 +340,6 @@ func (c *Client) fetch(p mra.Part) ([]byte, error) {
 		}
 	}
 
-	// 2. member fetch by name
 	var byName []byte
 	for _, z := range known {
 		if p.Name == "" {
@@ -341,7 +361,7 @@ func (c *Client) fetch(p mra.Part) ([]byte, error) {
 		}
 	}
 
-	// 3. whole zips, by CRC
+	// whole zips, for files renamed between MAME versions
 	if p.HasCRC {
 		for _, z := range known {
 			if err := c.downloadZip(z); err != nil {
@@ -354,9 +374,10 @@ func (c *Client) fetch(p mra.Part) ([]byte, error) {
 		}
 	}
 
-	// 4. Name fallback: a file with the right name but another CRC
+	// last resort: a file with the right name but another CRC
 	if byName != nil {
-		c.log("    warning: %s has crc %08x, not %08x as the MRA expects; using it anyway", p.Name, crc32.ChecksumIEEE(byName), p.CRC)
+		c.log("    warning: %s has crc %08x, not %08x as the MRA expects; using it anyway",
+			p.Name, crc32.ChecksumIEEE(byName), p.CRC)
 		return byName, nil
 	}
 	for _, z := range known {
@@ -378,7 +399,7 @@ func memberMissing(r Response) bool {
 	return r.Status == 503 && bytes.Contains(r.Body, []byte("exit status: 11"))
 }
 
-// fetchMember gets one file out of a zip on archive.org; nil, nil means "not there".
+// fetchMember returns nil, nil when the file isn't in the zip.
 func (c *Client) fetchMember(zipName, member string) ([]byte, error) {
 	e := c.index[strings.ToLower(zipName)]
 	r, err := c.get(c.zipURL(e)+"/"+url.PathEscape(member), nil)
@@ -395,25 +416,29 @@ func (c *Client) fetchMember(zipName, member string) ([]byte, error) {
 	}
 }
 
-// downloadZip stores a whole zip in the cache, fetched in Range chunks.
 func (c *Client) downloadZip(zipName string) error {
 	key := zipKey(zipName)
-	if c.Cache == "" {
-		if _, ok := c.mem[key]; ok {
-			return nil
-		}
-	} else if wfs.Exists(c.cachePath(key)) {
+	if c.open != nil && c.open.name == key {
+		return nil
+	}
+	if c.Cache != "" && wfs.Exists(c.cachePath(key)) {
 		return nil
 	}
 	e := c.index[strings.ToLower(zipName)]
+	if e.Size > maxZip {
+		return fmt.Errorf("%s is %s, too big to download", zipName, mib(e.Size))
+	}
 	chunk := c.Chunk
 	if chunk <= 0 {
-		chunk = DefaultChunk
+		chunk = defaultChunk
 	}
 	c.Stats.WholeZips++
 	c.log("    downloading %s (%s)...", zipName, mib(e.Size))
 
 	var buf bytes.Buffer
+	if e.Size > 0 {
+		buf.Grow(int(e.Size))
+	}
 	for off := int64(0); e.Size == 0 || off < e.Size; {
 		var headers map[string]string
 		if e.Size > 0 {
@@ -425,10 +450,10 @@ func (c *Client) downloadZip(zipName string) error {
 			return fmt.Errorf("could not download %s: %w", zipName, err)
 		}
 		if r.Status == 200 && off == 0 {
-			buf.Write(r.Body) // server ignored Range: we have it all
+			buf.Write(r.Body) // no Range sent, or the server ignored it: this is all of it
 			break
 		}
-		if r.Status != 206 || len(r.Body) == 0 {
+		if r.Status != 206 || len(r.Body) == 0 || e.Size == 0 {
 			return fmt.Errorf("archive.org returned %d for %s", r.Status, zipName)
 		}
 		buf.Write(r.Body)
@@ -440,22 +465,42 @@ func (c *Client) downloadZip(zipName string) error {
 	if e.Size > 0 && int64(buf.Len()) != e.Size {
 		return fmt.Errorf("%s: got %d bytes, expected %d", zipName, buf.Len(), e.Size)
 	}
-	if _, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len())); err != nil {
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
 		return fmt.Errorf("%s: downloaded file is not a valid zip: %w", zipName, err)
 	}
-	c.cacheWrite(key, buf.Bytes())
+	c.open = &openZip{name: key, zr: zr}
+	if c.Cache != "" {
+		c.cacheWrite(key, buf.Bytes())
+	}
 	return nil
 }
 
-// fromCachedZip finds a part in a downloaded zip: by CRC, or by name when
-// byName is set (also accepting "<anything>/<name>", the merged-set layout).
-func (c *Client) fromCachedZip(zipName string, p mra.Part, byName bool) ([]byte, bool) {
-	data, ok := c.cacheRead(zipKey(zipName))
-	if !ok {
+func (c *Client) zipReader(zipName string) (*zip.Reader, bool) {
+	key := zipKey(zipName)
+	if c.open != nil && c.open.name == key {
+		return c.open.zr, true
+	}
+	if c.Cache == "" {
+		return nil, false
+	}
+	data, err := wfs.ReadFile(c.cachePath(key))
+	if err != nil {
 		return nil, false
 	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
+		return nil, false
+	}
+	c.open = &openZip{name: key, zr: zr}
+	return zr, true
+}
+
+// fromCachedZip also accepts "<anything>/<name>" when matching by name: the
+// merged-set layout.
+func (c *Client) fromCachedZip(zipName string, p mra.Part, byName bool) ([]byte, bool) {
+	zr, ok := c.zipReader(zipName)
+	if !ok {
 		return nil, false
 	}
 	var pick *zip.File
@@ -473,7 +518,7 @@ func (c *Client) fromCachedZip(zipName string, p mra.Part, byName bool) ([]byte,
 			}
 		}
 	}
-	if pick == nil {
+	if pick == nil || pick.UncompressedSize64 > build.MaxROM {
 		return nil, false
 	}
 	rc, err := pick.Open()
@@ -481,8 +526,9 @@ func (c *Client) fromCachedZip(zipName string, p mra.Part, byName bool) ([]byte,
 		return nil, false
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(rc)
-	if err != nil {
+	// the limit guards against a header that understates the real size
+	b, err := io.ReadAll(io.LimitReader(rc, build.MaxROM+1))
+	if err != nil || len(b) > build.MaxROM {
 		return nil, false
 	}
 	return b, true
@@ -498,7 +544,6 @@ func mib(n int64) string {
 	return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
 }
 
-// CacheDir is the cache folder for an item under root (e.g. "host/cache").
 func CacheDir(root, item string) string {
 	if item == "" {
 		item = DefaultItem
@@ -506,13 +551,10 @@ func CacheDir(root, item string) string {
 	return root + "/" + safe(item)
 }
 
-// Chain tries several archives in order: a part comes from the first archive
-// that has it. Files are matched by CRC, so which archive a file came from
-// doesn't matter. Only "not found" moves on to the next archive; any other
-// error (network, archive.org down) is returned as is.
+// Chain tries archives in order. Only "not found" moves on to the next one; a
+// network error is returned as is.
 type Chain []*Client
 
-// Fetch implements build.Source.
 func (ch Chain) Fetch(p mra.Part) ([]byte, error) {
 	var first error
 	for _, c := range ch {
@@ -536,17 +578,16 @@ func (ch Chain) Fetch(p mra.Part) ([]byte, error) {
 	return nil, first
 }
 
-// Kinds implements build.SetKinds: each archive's kind, from its item name.
+// Kinds reads each archive's kind from its item name.
 func (ch Chain) Kinds() []string {
 	out := make([]string, len(ch))
 	for i, c := range ch {
-		out[i] = mra.SetKind(c.item())
+		out[i] = mra.NormalizeSetKind(c.item())
 	}
 	return out
 }
 
-// ForTypes implements build.SetKinds: the same archives (sharing caches and
-// counters), those of the given kinds first.
+// ForTypes shares the same clients, so caches and counters are shared too.
 func (ch Chain) ForTypes(types []string) build.Source {
 	want := map[string]bool{}
 	for _, t := range types {
@@ -554,7 +595,7 @@ func (ch Chain) ForTypes(types []string) build.Source {
 	}
 	var first, rest Chain
 	for _, c := range ch {
-		if want[mra.SetKind(c.item())] {
+		if want[mra.NormalizeSetKind(c.item())] {
 			first = append(first, c)
 		} else {
 			rest = append(rest, c)
@@ -563,24 +604,16 @@ func (ch Chain) ForTypes(types []string) build.Source {
 	return append(first, rest...)
 }
 
-// TakeStats returns the traffic of every archive since the last call.
+// TakeStats returns the traffic since the last call.
 func (ch Chain) TakeStats() Stats {
 	var s Stats
 	for _, c := range ch {
-		s.Requests += c.Stats.Requests
-		s.Bytes += c.Stats.Bytes
-		s.CacheHits += c.Stats.CacheHits
-		s.WholeZips += c.Stats.WholeZips
+		s.Add(c.Stats)
 		c.Stats = Stats{}
 	}
 	return s
 }
 
-// ParseItems reads an archive list: comma- or whitespace-separated item names.
 func ParseItems(s string) []string {
-	var out []string
-	for _, f := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
-		out = append(out, f)
-	}
-	return out
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
 }

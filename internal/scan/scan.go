@@ -1,37 +1,37 @@
-// Package scan finds the MRAs openFPGA arcade cores ship on the SD card and
-// decides where each built ROM goes and whether it is already up to date.
 package scan
 
 import (
+	"cmp"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
 
-// Job is one MRA to build.
 type Job struct {
-	MRA       string // guest path of the .mra
-	Platform  string // Assets/<Platform>
-	CommonDir string // guest path of Assets/<Platform>/common, where the ROM goes
+	MRA       string
+	Platform  string
+	CommonDir string // where the ROM goes
 }
 
-// Find lists every *.mra under <card>/Assets/*/common (any depth), sorted.
-// Hidden and macOS "._" files are skipped; the extension match ignores case.
-func Find(card string) ([]Job, error) {
+// Find lists every .mra under <card>/Assets/*/common, at any depth, sorted.
+// It also returns the folders it couldn't read, so their MRAs aren't skipped
+// silently.
+func Find(card string) (jobs []Job, unreadable []string, err error) {
 	assets := card + "/Assets"
 	platforms, err := wfs.ReadDir(assets)
 	if err != nil {
 		if !wfs.Exists(assets) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	var jobs []Job
 	for _, p := range platforms {
 		if !p.IsDir() || hidden(p.Name()) {
 			continue
@@ -40,18 +40,18 @@ func Find(card string) ([]Job, error) {
 		if !wfs.IsDir(common) {
 			continue
 		}
-		walk(common, func(file string) {
+		unreadable = append(unreadable, walk(common, func(file string) {
 			jobs = append(jobs, Job{MRA: file, Platform: p.Name(), CommonDir: common})
-		})
+		})...)
 	}
-	sort.Slice(jobs, func(i, j int) bool { return strings.ToLower(jobs[i].MRA) < strings.ToLower(jobs[j].MRA) })
-	return jobs, nil
+	slices.SortFunc(jobs, func(a, b Job) int { return cmp.Compare(strings.ToLower(a.MRA), strings.ToLower(b.MRA)) })
+	return jobs, unreadable, nil
 }
 
-func walk(dir string, found func(string)) {
+func walk(dir string, found func(string)) (unreadable []string) {
 	entries, err := wfs.ReadDir(dir)
 	if err != nil {
-		return
+		return []string{fmt.Sprintf("%s: could not read the folder: %v", dir, err)}
 	}
 	for _, e := range entries {
 		name := e.Name()
@@ -60,40 +60,74 @@ func walk(dir string, found func(string)) {
 		}
 		full := dir + "/" + name
 		if e.IsDir() {
-			walk(full, found)
+			unreadable = append(unreadable, walk(full, found)...)
 		} else if strings.EqualFold(path.Ext(name), ".mra") {
 			found(full)
 		}
 	}
+	return unreadable
 }
 
-func hidden(name string) bool { return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "._") }
+// hidden is true for dot files, which include macOS "._" resource files.
+func hidden(name string) bool { return strings.HasPrefix(name, ".") }
 
-// MD5 is the lower-case hex md5 of data.
+// ROMName is the file name cores' instance JSONs expect for an MRA's ROM.
+func ROMName(m *mra.MRA, mraPath string) string {
+	base := m.SetName
+	if base == "" {
+		base = mra.BaseName(mraPath)
+	}
+	return dosCleanBaseName(base) + ".rom"
+}
+
+const dosUnfriendly = " /\\()[]{}.!@%^*~<>|:?'\""
+
+// dosCleanBaseName makes the 8-character names cores use: longer names keep
+// their first 5 and last 3 bytes, then only the first occurrence of each
+// character DOS dislikes becomes '_', matching the names existing cores
+// reference. Any slash left after that goes too, so the name can never reach
+// into a folder.
+func dosCleanBaseName(name string) string {
+	b := []byte(name)
+	if len(b) > 8 {
+		b = append(append([]byte{}, b[:5]...), b[len(b)-3:]...)
+	}
+	for _, c := range []byte(dosUnfriendly) {
+		if i := slices.Index(b, c); i >= 0 {
+			b[i] = '_'
+		}
+	}
+	for i, c := range b {
+		if c == '/' || c == '\\' {
+			b[i] = '_'
+		}
+	}
+	return string(b)
+}
+
 func MD5(data []byte) string {
 	sum := md5.Sum(data)
 	return hex.EncodeToString(sum[:])
 }
 
-// Record remembers which ROMs the plugin built, from which MRA. It is what
-// lets a ROM count as up to date when its md5 can't be compared with the
-// MRA's: the MRA has no md5, or the ROM is patched (MRA md5s are taken before
-// patches are applied). It lives on the card, so it travels with the ROMs.
+// Record remembers which ROMs the plugin built from which MRA, so a ROM whose
+// md5 can't be compared with the MRA's (none given, or a patched ROM: MRA
+// md5s are taken before patching) still counts as up to date.
 type Record struct {
 	path  string
-	Built map[string]Entry `json:"built"` // guest path of the ROM → entry
+	Built map[string]Entry `json:"built"`
 }
 
-// Entry is one built ROM.
 type Entry struct {
-	MRA string `json:"mra_md5"` // md5 of the MRA file it was built from
-	ROM string `json:"rom_md5"` // md5 of the file written
+	MRAMD5 string `json:"mra_md5"`
+	ROMMD5 string `json:"rom_md5"`
 }
 
-// LoadRecord reads the record at path (an empty one if it is missing or unreadable).
-func LoadRecord(path string) *Record {
-	r := &Record{path: path, Built: map[string]Entry{}}
-	if data, err := wfs.ReadFile(path); err == nil {
+// LoadRecord returns an empty record when the file is missing or unreadable;
+// the md5 checks still work without it.
+func LoadRecord(file string) *Record {
+	r := &Record{path: file, Built: map[string]Entry{}}
+	if data, err := wfs.ReadFile(file); err == nil {
 		_ = json.Unmarshal(data, r)
 		if r.Built == nil {
 			r.Built = map[string]Entry{}
@@ -102,12 +136,10 @@ func LoadRecord(path string) *Record {
 	return r
 }
 
-// Set notes that target was built from mraData.
 func (r *Record) Set(target string, mraData, rom []byte) {
-	r.Built[target] = Entry{MRA: MD5(mraData), ROM: MD5(rom)}
+	r.Built[target] = Entry{MRAMD5: MD5(mraData), ROMMD5: MD5(rom)}
 }
 
-// Save writes the record.
 func (r *Record) Save() error {
 	if r.path == "" {
 		return nil
@@ -131,14 +163,11 @@ func UpToDate(target string, mraData []byte, accepted []string, rec *Record) boo
 		return false
 	}
 	sum := MD5(data)
-	for _, a := range accepted {
-		if a == sum {
-			return true
-		}
+	if slices.Contains(accepted, sum) {
+		return true
 	}
-	e, built := rec.Built[target]
-	if built {
-		return e.ROM == sum && e.MRA == MD5(mraData)
+	if e, built := rec.Built[target]; built {
+		return e.ROMMD5 == sum && e.MRAMD5 == MD5(mraData)
 	}
 	return len(accepted) == 0
 }

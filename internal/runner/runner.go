@@ -1,11 +1,11 @@
-// Package runner drives one plugin run: find MRAs, skip ROMs that are already
-// good, fetch what the rest need, build them and write them to the
-// card. It has no Extism dependency, so the whole flow is testable natively.
+// Package runner is the plugin's flow, kept free of Extism so it can be tested
+// natively.
 package runner
 
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,38 +16,38 @@ import (
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
 
-// Config says where things are.
 type Config struct {
-	Card      string        // guest path of the SD card ("pocket")
-	CacheRoot string        // guest path for the download cache ("host/cache"); "" = memory only
-	Items     []string      // archive.org items, tried in order (nil = archive.DefaultItems)
-	Base      string        // archive.org base URL ("" = archive.DefaultBase)
-	Budget    time.Duration // work time per call before asking to continue (0 = unlimited)
-	Record    string        // guest path of the built-ROMs record ("" = don't keep one)
+	Card      string
+	CacheRoot string        // "" keeps downloads in memory
+	Items     []string      // nil = archive.DefaultItems
+	Base      string        // "" = archive.DefaultBase
+	Budget    time.Duration // work time per call before asking to continue; 0 = unlimited
+	Record    string        // "" = don't keep a record of built ROMs
 }
 
-// State survives between plugin calls (it is stored as an Extism var).
+// State is kept between plugin calls as an Extism var.
 type State struct {
-	Jobs     []scan.Job    `json:"jobs"` // ROMs still to build
+	Jobs     []scan.Job    `json:"jobs"`
 	Next     int           `json:"next"`
-	Total    int           `json:"total"` // MRAs found
+	Total    int           `json:"total"`
 	UpToDate int           `json:"up_to_date"`
 	Built    int           `json:"built"`
 	Failed   []string      `json:"failed"`
-	Skipped  []string      `json:"skipped,omitempty"` // MRAs not built, and why
-	Net      archive.Stats `json:"net"`               // network totals across calls
+	Skipped  []string      `json:"skipped,omitempty"`
+	Net      archive.Stats `json:"net"`
 }
 
-// Remaining is how many ROMs are left to build.
 func (s *State) Remaining() int { return len(s.Jobs) - s.Next }
 
-// Runner does the work.
 type Runner struct {
 	Cfg     Config
 	HTTP    archive.HTTP
 	Builder build.Builder
 	Log     func(string)
 	Now     func() time.Time
+	// Start is when the plugin call began; the time budget counts from it,
+	// so the scan before Work is included. Zero means "when Work starts".
+	Start time.Time
 
 	chain  archive.Chain
 	record *scan.Record
@@ -92,16 +92,19 @@ func (r *Runner) archive() archive.Chain {
 
 // Scan finds the MRAs and keeps those whose ROM is missing or wrong.
 func (r *Runner) Scan() (*State, error) {
-	jobs, err := scan.Find(r.Cfg.Card)
+	jobs, unreadable, err := scan.Find(r.Cfg.Card)
 	if err != nil {
 		return nil, fmt.Errorf("could not read the SD card: %w", err)
 	}
 	st := &State{Total: len(jobs)}
+	for _, u := range unreadable {
+		st.Failed = append(st.Failed, display(u))
+	}
 	platforms := map[string]bool{}
 	// The 8-character ROM names can collide (Air Duel World and Japan both
 	// make airdum72.rom): build one MRA per file, or each run would rebuild
 	// the file from the other MRA.
-	claimed := map[string]string{} // target → MRA that makes it
+	claimed := map[string]string{}
 	for _, j := range jobs {
 		platforms[j.Platform] = true
 		data, err := wfs.ReadFile(j.MRA)
@@ -142,7 +145,11 @@ func (r *Runner) Scan() (*State, error) {
 func (r *Runner) Work(st *State) bool {
 	var deadline time.Time
 	if r.Cfg.Budget > 0 {
-		deadline = r.now().Add(r.Cfg.Budget)
+		start := r.Start
+		if start.IsZero() {
+			start = r.now()
+		}
+		deadline = start.Add(r.Cfg.Budget)
 	}
 	defer r.collectStats(st)
 	for st.Next < len(st.Jobs) {
@@ -155,13 +162,8 @@ func (r *Runner) Work(st *State) bool {
 	return true
 }
 
-// collectStats moves this call's network counters into the saved state.
 func (r *Runner) collectStats(st *State) {
-	s := r.chain.TakeStats()
-	st.Net.Requests += s.Requests
-	st.Net.Bytes += s.Bytes
-	st.Net.CacheHits += s.CacheHits
-	st.Net.WholeZips += s.WholeZips
+	st.Net.Add(r.chain.TakeStats())
 }
 
 func (r *Runner) buildOne(st *State, j scan.Job, n, of int) {
@@ -182,19 +184,18 @@ func (r *Runner) buildOne(st *State, j scan.Job, n, of int) {
 		return
 	}
 	r.log("%s: fetching %d file(s)...", label, len(m.Needs()))
-	// the builder fetches what the recipe it picks needs
-	res, err := r.Builder.Build(data, j.MRA, r.archive())
+	res, err := r.Builder.Build(data, r.archive())
 	if err != nil {
 		fail("%v", err)
 		return
 	}
 	rom := res.ROM
-	if accepted := m.AcceptedMD5s(); len(accepted) > 0 && !contains(accepted, res.MD5) {
+	if accepted := m.AcceptedMD5s(); len(accepted) > 0 && !slices.Contains(accepted, res.MD5) {
 		fail("built ROM md5 %s doesn't match the MRA (%s); not written", res.MD5, strings.Join(accepted, " or "))
 		return
 	}
 	dest := r.target(j, m)
-	if _, err := wfs.WriteFileAtomic(dest, rom); err != nil {
+	if err := wfs.ReplaceFile(dest, rom); err != nil {
 		fail("could not write %s: %v", display(dest), err)
 		return
 	}
@@ -235,27 +236,18 @@ func (r *Runner) Summary(st *State, stopped bool) {
 		}
 	}
 	if n := st.Net; n.Requests > 0 || n.CacheHits > 0 {
-		r.log("Downloaded %.1f MiB in %d request(s); %d file(s) came from the cache.", float64(n.Bytes)/(1<<20), n.Requests, n.CacheHits)
+		r.log("Downloaded %.1f MiB in %d request(s); %d file(s) came from the cache.",
+			float64(n.Bytes)/(1<<20), n.Requests, n.CacheHits)
 	}
 }
 
 func (r *Runner) target(j scan.Job, m *mra.MRA) string {
-	return j.CommonDir + "/" + r.Builder.ROMName(m, j.MRA)
+	return j.CommonDir + "/" + scan.ROMName(m, j.MRA)
 }
 
-// display shortens a guest path for messages: "Assets/dkong/common/x.mra".
 func display(p string) string {
-	if i := strings.Index(p, "/"); i >= 0 {
-		return p[i+1:]
+	if _, rest, ok := strings.Cut(p, "/"); ok {
+		return rest
 	}
 	return p
-}
-
-func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }

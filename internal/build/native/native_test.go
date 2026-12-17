@@ -3,6 +3,7 @@ package native
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"strings"
@@ -28,7 +29,7 @@ func (f files) Fetch(p mra.Part) ([]byte, error) {
 			return data, nil
 		}
 	}
-	return nil, fmt.Errorf("%s not found", p)
+	return nil, fmt.Errorf("%s: %w", p, build.ErrNotFound)
 }
 
 func crc(s string) string { return fmt.Sprintf("%08x", crc32.ChecksumIEEE([]byte(s))) }
@@ -38,16 +39,14 @@ func md5hex(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-func assemble(t *testing.T, rom string, src files) ([]byte, string, []string) {
+func assemble(t *testing.T, rom string, src files) ([]byte, string) {
 	t.Helper()
-	var warnings []string
-	b := Builder{Warn: func(s string) { warnings = append(warnings, s) }}
 	doc := `<misterromdescription><setname>t</setname>` + rom + `</misterromdescription>`
-	res, err := b.Build([]byte(doc), "t.mra", src)
+	res, err := Builder{}.Build([]byte(doc), src)
 	if err != nil {
 		t.Fatalf("%s: %v", rom, err)
 	}
-	return res.ROM, res.MD5, warnings
+	return res.ROM, res.MD5
 }
 
 func TestParts(t *testing.T) {
@@ -65,10 +64,12 @@ func TestParts(t *testing.T) {
 		{`<part crc="12345678">5a</part>`, "Z"},                        // crc not found: embedded fallback
 		{`<part></part>`, ""},                                          // empty part writes nothing
 	} {
-		got, _, _ := assemble(t, `<rom index="0" zip="g.zip">`+c.rom+`</rom>`, src)
-		if string(got) != c.want {
-			t.Errorf("%s\n got %q\nwant %q", c.rom, got, c.want)
-		}
+		t.Run(c.rom, func(t *testing.T) {
+			got, _ := assemble(t, `<rom index="0" zip="g.zip">`+c.rom+`</rom>`, src)
+			if string(got) != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
@@ -96,10 +97,12 @@ func TestInterleave(t *testing.T) {
 		// offset/length on children, and a repeated group
 		{`<interleave output="16" repeat="2"><part name="hi.bin" offset="2"/><part name="lo.bin" length="2"/></interleave>`, "CaDbCaDb"},
 	} {
-		got, _, _ := assemble(t, `<rom index="0" zip="g.zip">`+c.rom+`</rom>`, src)
-		if string(got) != c.want {
-			t.Errorf("%s\n got %q\nwant %q", c.rom, got, c.want)
-		}
+		t.Run(c.rom, func(t *testing.T) {
+			got, _ := assemble(t, `<rom index="0" zip="g.zip">`+c.rom+`</rom>`, src)
+			if string(got) != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
@@ -114,17 +117,70 @@ func TestInterleaveErrors(t *testing.T) {
 		`<interleave output="16"><part name="missing"/><part name="a"/></interleave>`,
 		`<part name="missing.bin"/>`,
 	} {
-		b := Builder{}
-		doc := `<misterromdescription><rom index="0" zip="g.zip">` + rom + `</rom></misterromdescription>`
-		if _, err := b.Build([]byte(doc), "x.mra", src); err == nil {
-			t.Errorf("expected an error: %s", rom)
-		}
+		t.Run(rom, func(t *testing.T) {
+			doc := `<misterromdescription><rom index="0" zip="g.zip">` + rom + `</rom></misterromdescription>`
+			if _, err := (Builder{}).Build([]byte(doc), src); err == nil {
+				t.Error("expected an error")
+			}
+		})
 	}
 }
 
+func TestSizeCap(t *testing.T) {
+	src := files{"g.zip": {"a": []byte("ab")}}
+	for _, rom := range []string{
+		`<part repeat="-1">00</part>`,
+		`<part name="a" repeat="0xFFFFFFFF"/>`,
+		`<part>00</part><patch offset="0xFFFFFFF0">01</patch>`,
+		`<interleave output="16" repeat="99999999999"><part name="a" map="01"/><part name="a" map="10"/></interleave>`,
+		`<interleave output="16"><part name="a" map="01" repeat="0xFFFFFFFF"/><part name="a" map="10"/></interleave>`,
+	} {
+		t.Run(rom, func(t *testing.T) {
+			doc := `<misterromdescription><rom index="0" zip="g.zip">` + rom + `</rom></misterromdescription>`
+			if _, err := (Builder{}).Build([]byte(doc), src); !errors.Is(err, errTooBig) {
+				t.Errorf("got %v, want the size cap", err)
+			}
+		})
+	}
+}
+
+type failing struct{ err error }
+
+func (f failing) Fetch(mra.Part) ([]byte, error) { return nil, f.err }
+
+func TestFallbackDataOnlyForMissingFiles(t *testing.T) {
+	doc := []byte(`<misterromdescription><rom index="0" zip="g.zip"><part crc="12345678">5a</part></rom></misterromdescription>`)
+	res, err := Builder{}.Build(doc, failing{fmt.Errorf("x: %w", build.ErrNotFound)})
+	if err != nil || string(res.ROM) != "Z" {
+		t.Errorf("missing file: %q %v, want the embedded data", res.ROM, err)
+	}
+	down := errors.New("archive.org returned 503")
+	if _, err := (Builder{}).Build(doc, failing{down}); !errors.Is(err, down) {
+		t.Errorf("server error: %v, want it returned rather than the embedded data", err)
+	}
+}
+
+func TestNetworkErrorStopsRecipes(t *testing.T) {
+	doc := []byte(`<misterromdescription>
+		<rom index="0" zip="a.zip"><part name="x"/></rom>
+		<rom index="0" zip="b.zip"><part name="x"/></rom>
+	</misterromdescription>`)
+	src := &counting{err: errors.New("connection reset")}
+	if _, err := (Builder{}).Build(doc, src); err == nil || src.n != 1 {
+		t.Errorf("err %v after %d fetches, want the error after 1", err, src.n)
+	}
+}
+
+type counting struct {
+	err error
+	n   int
+}
+
+func (c *counting) Fetch(mra.Part) ([]byte, error) { c.n++; return nil, c.err }
+
 func TestPatchesAndMD5(t *testing.T) {
 	src := files{"g.zip": {"a.bin": []byte("AAAA")}}
-	rom, sum, _ := assemble(t, `<rom index="0" zip="g.zip"><part name="a.bin"/><patch offset="1">42 43</patch><patch offset="6">44</patch></rom>`, src)
+	rom, sum := assemble(t, `<rom index="0" zip="g.zip"><part name="a.bin"/><patch offset="1">42 43</patch><patch offset="6">44</patch></rom>`, src)
 	// patches overwrite, and grow the ROM with zeros when they go past its end
 	if string(rom) != "ABCA\x00\x00D" {
 		t.Errorf("rom %q", rom)
@@ -137,7 +193,7 @@ func TestPatchesAndMD5(t *testing.T) {
 
 func TestInterleaveMD5IsMiSTers(t *testing.T) {
 	src := files{"g.zip": {"hi.bin": []byte("ABCD"), "lo.bin": []byte("abcd")}}
-	rom, sum, _ := assemble(t, `<rom index="0" zip="g.zip"><part>2e</part><interleave output="16"><part name="hi.bin" map="10"/><part name="lo.bin" map="01"/></interleave></rom>`, src)
+	rom, sum := assemble(t, `<rom index="0" zip="g.zip"><part>2e</part><interleave output="16"><part name="hi.bin" map="10"/><part name="lo.bin" map="01"/></interleave></rom>`, src)
 	if string(rom) != ".aAbBcCdD" {
 		t.Errorf("rom %q", rom)
 	}
@@ -155,34 +211,16 @@ func TestAlternativeRecipes(t *testing.T) {
 		<rom index="0" zip="new.zip" md5="` + good + `"><part name="a.bin"/></rom>
 	</misterromdescription>`
 	var warned []string
-	res, err := Builder{Warn: func(s string) { warned = append(warned, s) }}.Build([]byte(doc), "x.mra", src)
+	res, err := Builder{Warn: func(s string) { warned = append(warned, s) }}.Build([]byte(doc), src)
 	if err != nil || string(res.ROM) != "new" || len(warned) != 1 {
 		t.Fatalf("%q %v %v", res.ROM, err, warned)
 	}
 
 	// no recipe matches its md5: the first buildable one is returned for the caller to reject
 	doc = strings.ReplaceAll(doc, good, strings.Repeat("0", 32))
-	res, err = Builder{}.Build([]byte(doc), "x.mra", src)
+	res, err = Builder{}.Build([]byte(doc), src)
 	if err != nil || string(res.ROM) != "new" || res.MD5 != good {
 		t.Fatalf("%q %v", res.ROM, err)
-	}
-}
-
-func TestROMName(t *testing.T) {
-	b := Builder{}
-	for _, c := range []struct{ set, mra, want string }{
-		{"dkong", "x/Donkey Kong.mra", "dkong.rom"},
-		{"galagao", "x/Galaga.mra", "galagao.rom"},
-		{"mspacman", "x.mra", "mspacman.rom"},     // 8: kept
-		{"spinlbrkj", "x.mra", "spinlrkj.rom"},    // >8: first 5 + last 3
-		{"", "x/Ms. Pac-Man.mra", "Ms__PMan.rom"}, // "Ms. PMan", first ' ' and first '.' replaced
-		{"a.b.c", "x.mra", "a_b.c.rom"},           // only the first '.' (strchr)
-		{"x(1)", "x.mra", "x_1_.rom"},
-	} {
-		got := b.ROMName(&mra.MRA{SetName: c.set}, c.mra)
-		if got != c.want {
-			t.Errorf("ROMName(%q, %q) = %q, want %q", c.set, c.mra, got, c.want)
-		}
 	}
 }
 
@@ -213,7 +251,7 @@ func TestRecipesByType(t *testing.T) {
 	</misterromdescription>`)
 	var fetched []string
 	nonmergedFirst := kindedFiles{kinds: []string{"nonmerged", "merged"}, src: src, fetched: &fetched}
-	res, err := Builder{}.Build(doc, "x.mra", nonmergedFirst)
+	res, err := Builder{}.Build(doc, nonmergedFirst)
 	if err != nil || string(res.ROM) != "nonmerged" || res.Recipe != 1 {
 		t.Fatalf("%q recipe %d %v", res.ROM, res.Recipe, err)
 	}
@@ -221,17 +259,17 @@ func TestRecipesByType(t *testing.T) {
 		t.Errorf("fetched with types %v", fetched)
 	}
 	mergedFirst := kindedFiles{kinds: []string{"merged", "nonmerged"}, src: src, fetched: &fetched}
-	if res, _ := (Builder{}).Build(doc, "x.mra", mergedFirst); string(res.ROM) != "merged" || res.Recipe != 0 {
+	if res, _ := (Builder{}).Build(doc, mergedFirst); string(res.ROM) != "merged" || res.Recipe != 0 {
 		t.Errorf("merged archive first: %q", res.ROM)
 	}
 	// a source without kinds keeps document order
-	if res, _ := (Builder{}).Build(doc, "x.mra", src); string(res.ROM) != "merged" {
+	if res, _ := (Builder{}).Build(doc, src); string(res.ROM) != "merged" {
 		t.Errorf("plain source: %q", res.ROM)
 	}
 	// a lone typed recipe keeps the archives' order
 	fetched = nil
 	lone := []byte(`<misterromdescription><rom index="0" zip="m.zip" type="merged"><part name="a.bin"/></rom></misterromdescription>`)
-	if _, err := (Builder{}).Build(lone, "x.mra", nonmergedFirst); err != nil || strings.Join(fetched, ",") != "" {
+	if _, err := (Builder{}).Build(lone, nonmergedFirst); err != nil || strings.Join(fetched, ",") != "" {
 		t.Errorf("lone recipe fetched with types %v (%v)", fetched, err)
 	}
 	// an untyped recipe suits any archive and keeps its place
@@ -239,7 +277,7 @@ func TestRecipesByType(t *testing.T) {
 		<rom index="0" zip="m.zip"><part name="a.bin"/></rom>
 		<rom index="0" zip="n.zip" type="nonmerged"><part name="a.bin"/></rom>
 	</misterromdescription>`)
-	if res, _ := (Builder{}).Build(untyped, "x.mra", nonmergedFirst); string(res.ROM) != "merged" {
+	if res, _ := (Builder{}).Build(untyped, nonmergedFirst); string(res.ROM) != "merged" {
 		t.Errorf("untyped: %q", res.ROM)
 	}
 }

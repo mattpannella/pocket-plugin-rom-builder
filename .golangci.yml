@@ -1,0 +1,28 @@
+version: "2"
+
+linters:
+  enable:
+    - copyloopvar
+    - errorlint
+    - gocritic
+    - intrange
+    - misspell
+    - nolintlint
+    - perfsprint
+    - unconvert
+    - unparam
+  settings:
+    errcheck:
+      exclude-functions:
+        - (*os.File).Close
+        - (io.ReadCloser).Close
+  exclusions:
+    rules:
+      # the wasm exports are called by the host, which the linter can't see
+      - path: ^(main|main_native|builder)\.go$
+        linters:
+          - unused
+
+formatters:
+  enable:
+    - gofmt

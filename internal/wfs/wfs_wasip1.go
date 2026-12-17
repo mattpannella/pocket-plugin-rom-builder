@@ -4,6 +4,7 @@ package wfs
 
 import (
 	"os"
+	"strings"
 	"structs"
 	"sync"
 	"syscall"
@@ -53,20 +54,13 @@ func loadMounts() {
 		if p.nameLen > 0 && fdPrestatDirName(fd, &name[0], p.nameLen) != 0 {
 			return
 		}
-		n := string(name)
-		for len(n) > 0 && (n[0] == '/' || n[0] == '.') {
-			n = n[1:]
-		}
-		for len(n) > 0 && n[len(n)-1] == '/' {
-			n = n[:len(n)-1]
-		}
+		n := strings.TrimRight(strings.TrimLeft(string(name), "/."), "/")
 		if _, dup := mounts[n]; !dup {
 			mounts[n] = fd
 		}
 	}
 }
 
-// Mounted reports whether the host exposed the named mount ("pocket", "host").
 func Mounted(name string) bool {
 	mountsOnce.Do(loadMounts)
 	_, ok := mounts[name]
@@ -99,12 +93,10 @@ func openFlags(path string, flags int, perm uint32) (*os.File, error) {
 	return os.NewFile(uintptr(fd), path), nil
 }
 
-// Open opens path for reading (files and directories).
 func Open(path string) (*os.File, error) {
 	return openFlags(path, syscall.O_RDONLY, 0)
 }
 
-// Create creates or truncates path for writing.
 func Create(path string) (*os.File, error) {
 	return openFlags(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC, 0o644)
 }
@@ -121,7 +113,6 @@ func mkdir(path string) error {
 	return nil
 }
 
-// Rename moves oldPath to newPath (both may be in different mounts only if the host allows it).
 func Rename(oldPath, newPath string) error {
 	od, orel, err := resolve("rename", oldPath)
 	if err != nil {
@@ -139,7 +130,6 @@ func Rename(oldPath, newPath string) error {
 	return nil
 }
 
-// Remove deletes a file.
 func Remove(path string) error {
 	dir, rel, err := resolve("remove", path)
 	if err != nil {

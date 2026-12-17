@@ -50,7 +50,7 @@ func (f *fakeHTTP) Get(u string, _ map[string]string) (archive.Response, error) 
 type concat struct{}
 
 // An optional trailing <patch> is applied after the md5, as MiSTer does.
-func (concat) Build(xml []byte, _ string, src build.Source) (build.Result, error) {
+func (concat) Build(xml []byte, src build.Source) (build.Result, error) {
 	m, err := mra.Parse(xml)
 	if err != nil {
 		return build.Result{}, err
@@ -70,8 +70,6 @@ func (concat) Build(xml []byte, _ string, src build.Source) (build.Result, error
 	res.ROM = out
 	return res, nil
 }
-
-func (concat) ROMName(m *mra.MRA, _ string) string { return m.SetName + ".rom" }
 
 func mraDoc(set, zipName, md5 string, parts map[string][]byte, order []string) string {
 	var b strings.Builder
@@ -99,18 +97,21 @@ func setup(t *testing.T) *env {
 }
 
 func (e *env) write(t *testing.T, rel, body string) {
+	t.Helper()
 	p := filepath.Join(e.card, filepath.FromSlash(rel))
-	os.MkdirAll(filepath.Dir(p), 0o755)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (e *env) runner(b build.Builder) *Runner {
+func (e *env) runner() *Runner {
 	return &Runner{
 		Cfg:     Config{Card: "pocket", CacheRoot: "host/cache", Record: "pocket/Plugins/rom-builder/built.json"},
 		HTTP:    e.http,
-		Builder: b,
+		Builder: concat{},
 		Log:     func(s string) { e.logs = append(e.logs, s) },
 	}
 }
@@ -144,7 +145,7 @@ func TestBuildsThenSkips(t *testing.T) {
 	dk := e.game(t, "dkong", "dkong", true)
 	gal := e.game(t, "galaga", "galaga", true)
 
-	st := run(e.runner(concat{}))
+	st := run(e.runner())
 	if st.Built != 2 || len(st.Failed) != 0 {
 		t.Fatalf("state %+v\n%s", st, strings.Join(e.logs, "\n"))
 	}
@@ -157,7 +158,7 @@ func TestBuildsThenSkips(t *testing.T) {
 
 	// second run: everything up to date, no network at all
 	e.http.requests = 0
-	st = run(e.runner(concat{}))
+	st = run(e.runner())
 	if st.UpToDate != 2 || st.Built != 0 || e.http.requests != 0 {
 		t.Fatalf("second run: %+v requests=%d", st, e.http.requests)
 	}
@@ -166,10 +167,12 @@ func TestBuildsThenSkips(t *testing.T) {
 func TestRebuildAfterROMIsDeletedUsesCache(t *testing.T) {
 	e := setup(t)
 	e.game(t, "dkong", "dkong", true)
-	run(e.runner(concat{}))
-	os.Remove(filepath.Join(e.card, "Assets/dkong/common/dkong.rom"))
+	run(e.runner())
+	if err := os.Remove(filepath.Join(e.card, "Assets/dkong/common/dkong.rom")); err != nil {
+		t.Fatal(err)
+	}
 	e.http.requests = 0
-	st := run(e.runner(concat{}))
+	st := run(e.runner())
 	if st.Built != 1 || e.http.requests != 0 {
 		t.Fatalf("%+v requests=%d", st, e.http.requests)
 	}
@@ -178,7 +181,7 @@ func TestRebuildAfterROMIsDeletedUsesCache(t *testing.T) {
 func TestMD5MismatchIsNotWritten(t *testing.T) {
 	e := setup(t)
 	e.game(t, "dkong", "dkong", false)
-	st := run(e.runner(concat{}))
+	st := run(e.runner())
 	if st.Built != 0 || len(st.Failed) != 1 || !strings.Contains(st.Failed[0], "md5") {
 		t.Fatalf("%+v", st)
 	}
@@ -192,7 +195,7 @@ func TestMissingFileFailsOnlyThatGame(t *testing.T) {
 	e.game(t, "dkong", "dkong", true)
 	e.write(t, "Assets/x/common/lost.mra", `<misterromdescription><setname>lost</setname><rom index="0" zip="lost.zip"><part crc="12345678" name="z.bin"/></rom></misterromdescription>`)
 	e.write(t, "Assets/x/common/broken.mra", `not xml`)
-	st := run(e.runner(concat{}))
+	st := run(e.runner())
 	if st.Built != 1 || len(st.Failed) != 2 {
 		t.Fatalf("%+v\n%s", st, strings.Join(e.logs, "\n"))
 	}
@@ -204,7 +207,7 @@ func TestBudgetPausesAndResumes(t *testing.T) {
 		e.game(t, "p", s, true)
 	}
 	clock := time.Unix(0, 0)
-	r := e.runner(concat{})
+	r := e.runner()
 	r.Cfg.Budget = time.Minute
 	r.Now = func() time.Time { clock = clock.Add(40 * time.Second); return clock }
 	st, _ := r.Scan()
@@ -214,10 +217,16 @@ func TestBudgetPausesAndResumes(t *testing.T) {
 	if st.Remaining() == 0 || st.Built == 0 {
 		t.Fatalf("after first slice: %+v", st)
 	}
-	// the state round-trips through JSON (how the plugin keeps it between calls)
-	data, _ := json.Marshal(st)
+	// the plugin keeps the state as JSON between calls and builds a new Runner
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var resumed State
-	json.Unmarshal(data, &resumed)
+	if err := json.Unmarshal(data, &resumed); err != nil {
+		t.Fatal(err)
+	}
+	r = e.runner()
 	for !r.Work(&resumed) {
 	}
 	if resumed.Net.Requests == 0 {
@@ -236,19 +245,19 @@ func TestPatchedROMIsNotRebuiltEveryRun(t *testing.T) {
 	doc = strings.Replace(doc, "</rom>", `<patch offset="1">42</patch></rom>`, 1)
 	e.write(t, "Assets/x/common/p.mra", doc)
 
-	st := run(e.runner(concat{}))
+	st := run(e.runner())
 	got, _ := os.ReadFile(filepath.Join(e.card, "Assets/x/common/p.rom"))
 	if st.Built != 1 || string(got) != "ABAA" {
 		t.Fatalf("%+v %q\n%s", st, got, strings.Join(e.logs, "\n"))
 	}
 	// the file's md5 never equals the MRA's (that one is pre-patch); the record covers it
-	st = run(e.runner(concat{}))
+	st = run(e.runner())
 	if st.UpToDate != 1 || st.Built != 0 {
 		t.Fatalf("second run: %+v", st)
 	}
 	// editing the MRA triggers a rebuild
 	e.write(t, "Assets/x/common/p.mra", strings.Replace(doc, `offset="1">42`, `offset="2">43`, 1))
-	st = run(e.runner(concat{}))
+	st = run(e.runner())
 	got, _ = os.ReadFile(filepath.Join(e.card, "Assets/x/common/p.rom"))
 	if st.Built != 1 || string(got) != "AACA" {
 		t.Fatalf("after MRA change: %+v %q", st, got)
@@ -257,7 +266,7 @@ func TestPatchedROMIsNotRebuiltEveryRun(t *testing.T) {
 
 func TestNoMRAs(t *testing.T) {
 	e := setup(t)
-	st := run(e.runner(concat{}))
+	st := run(e.runner())
 	if st.Total != 0 || !strings.Contains(e.logs[0], "No MRA") {
 		t.Fatalf("%+v %v", st, e.logs)
 	}
@@ -271,8 +280,8 @@ func TestSameFileFromTwoMRAsIsBuiltOnce(t *testing.T) {
 	e.http.zips["airduelj.zip"] = jp
 	e.write(t, "Assets/m72/common/zz Air Duel (Japan).mra", mraDoc("airduel", "airduelj.zip", scan.MD5(jp["a.bin"]), jp, []string{"a.bin"}))
 
-	for i := 0; i < 2; i++ {
-		st := run(e.runner(concat{}))
+	for i := range 2 {
+		st := run(e.runner())
 		if st.Built+st.UpToDate != 1 || len(st.Skipped) != 1 || len(st.Failed) != 0 {
 			t.Fatalf("run %d: %+v\n%s", i+1, st, strings.Join(e.logs, "\n"))
 		}
@@ -283,5 +292,25 @@ func TestSameFileFromTwoMRAsIsBuiltOnce(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(e.card, "Assets/m72/common/airduel.rom"))
 	if !bytes.Equal(got, world) {
 		t.Errorf("rom %q, want the first MRA's", got)
+	}
+}
+
+func TestBudgetCountsFromCallStart(t *testing.T) {
+	e := setup(t)
+	for _, s := range []string{"a", "b"} {
+		e.game(t, "p", s, true)
+	}
+	start := time.Unix(0, 0)
+	later := start.Add(2 * time.Minute) // e.g. scanning a big card took that long
+	r := e.runner()
+	r.Cfg.Budget = time.Minute
+	r.Now = func() time.Time { return later }
+	r.Start = start
+	st, err := r.Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Work(st) || st.Built != 1 {
+		t.Fatalf("a call already past its budget should stop after one ROM: %+v", st)
 	}
 }

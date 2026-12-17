@@ -1,8 +1,5 @@
-// Package mra parses MiSTer ROM Recipes (MRA) into the model the builder uses
-// from: the set name, and for every <rom index="0"> its zips, md5, parts,
-// interleave groups and patches.
-//
-// Parsing rules, chosen so existing MRAs build the bytes cores expect:
+// Package mra parses MiSTer ROM Recipes. Parsing rules, chosen so existing
+// MRAs build the bytes cores expect:
 //   - numbers use C strtoul rules (0x → hex, leading 0 → octal, stop at the
 //     first invalid character); crc is always hex;
 //   - a part's "length" may also be written "size";
@@ -17,6 +14,7 @@ package mra
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -24,15 +22,13 @@ import (
 	"unicode/utf8"
 )
 
-// Part is a reference to an external file a ROM is made from.
 type Part struct {
-	Zips   []string // candidate zips, in lookup order
-	Name   string   // file name inside the zip ("" when only the crc is known)
+	Zips   []string // in lookup order
+	Name   string   // "" when only the crc is known
 	CRC    uint32
 	HasCRC bool
 }
 
-// String identifies the part in log messages.
 func (p Part) String() string {
 	s := strings.Join(p.Zips, "|") + ":" + p.Name
 	if p.HasCRC {
@@ -41,15 +37,14 @@ func (p Part) String() string {
 	return s
 }
 
-// External reports whether the part refers to a file (by name or crc).
-func (p Part) External() bool { return p.Name != "" || p.HasCRC }
+func (p Part) IsExternal() bool { return p.Name != "" || p.HasCRC }
 
-// Item is one entry of a ROM recipe: a part or a group (interleave).
+// Item is a part or a group (interleave).
 type Item struct {
 	IsGroup bool
 
 	// part
-	Ref      Part   // file reference (Ref.External() is false for pure data)
+	Ref      Part
 	Data     []byte // embedded data, used when there is no file match
 	Offset   uint32
 	Length   uint32 // 0 = to the end
@@ -64,13 +59,12 @@ type Item struct {
 	Children    []Item
 }
 
-// Patch overwrites bytes after the ROM is assembled.
 type Patch struct {
 	Offset uint32
 	Data   []byte
 }
 
-// ROM is one <rom index="0"> recipe. Several may exist: later ones are md5 fallbacks.
+// ROM is one <rom index="0"> recipe; later ones are md5 fallbacks.
 type ROM struct {
 	Zips []string
 	// Types are the kinds of MAME set the recipe is written for, from the
@@ -81,11 +75,10 @@ type ROM struct {
 	Patches []Patch
 }
 
-// MRA is the parsed recipe.
 type MRA struct {
 	Name        string
 	SetName     string
-	MameVersion string
+	MAMEVersion string
 	ROMs        []ROM // index 0 only, in document order
 }
 
@@ -105,7 +98,6 @@ func (n *node) attr(name string) (string, bool) {
 	return "", false
 }
 
-// Parse reads an MRA document.
 func Parse(data []byte) (*MRA, error) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.Strict = false
@@ -126,7 +118,7 @@ func Parse(data []byte) (*MRA, error) {
 		case "setname":
 			m.SetName = strings.TrimSpace(c.Text)
 		case "mameversion":
-			m.MameVersion = strings.TrimSpace(c.Text)
+			m.MAMEVersion = strings.TrimSpace(c.Text)
 		}
 	}
 	var walk func(n *node) error
@@ -155,7 +147,7 @@ func Parse(data []byte) (*MRA, error) {
 		return nil, err
 	}
 	if len(m.ROMs) == 0 {
-		return nil, fmt.Errorf("no <rom index=\"0\"> in MRA")
+		return nil, errors.New(`no <rom index="0"> in MRA`)
 	}
 	return m, nil
 }
@@ -167,7 +159,7 @@ func readROM(n *node) (ROM, error) {
 	}
 	if t, ok := n.attr("type"); ok {
 		for _, v := range strings.Split(t, "|") {
-			if v = SetKind(v); v != "" {
+			if v = NormalizeSetKind(v); v != "" {
 				rom.Types = append(rom.Types, v)
 			}
 		}
@@ -264,7 +256,7 @@ func readPart(n *node, index int, zips []string) (Item, error) {
 			it.Data = parseHex(text)
 		}
 	}
-	if it.Ref.External() && len(it.Ref.Zips) == 0 {
+	if it.Ref.IsExternal() && len(it.Ref.Zips) == 0 {
 		return it, fmt.Errorf("part %s: no zip given", it.Ref.Name)
 	}
 	return it, nil
@@ -291,16 +283,12 @@ func patternFromMap(m string) ([]int, int) {
 
 func parsePattern(p string) []int {
 	out := make([]int, len(p))
-	for i := 0; i < len(p); i++ {
+	for i := range len(p) {
 		out[i] = int(p[i]) - '0'
 	}
 	return out
 }
 
-// MD5 is the expected md5 of the primary recipe ("" when the MRA gives none).
-func (m *MRA) MD5() string { return m.ROMs[0].MD5 }
-
-// AcceptedMD5s lists every md5 an index-0 recipe accepts.
 func (m *MRA) AcceptedMD5s() []string {
 	var out []string
 	for _, r := range m.ROMs {
@@ -311,7 +299,6 @@ func (m *MRA) AcceptedMD5s() []string {
 	return out
 }
 
-// Parts lists the external file references of a recipe, in document order.
 func (r ROM) Parts() []Part {
 	var out []Part
 	var add func(items []Item)
@@ -319,7 +306,7 @@ func (r ROM) Parts() []Part {
 		for _, it := range items {
 			if it.IsGroup {
 				add(it.Children)
-			} else if it.Ref.External() {
+			} else if it.Ref.IsExternal() {
 				out = append(out, it.Ref)
 			}
 		}
@@ -328,9 +315,8 @@ func (r ROM) Parts() []Part {
 	return out
 }
 
-// Needs lists the distinct external files the primary recipe must fetch.
-// Parts that carry embedded data as a fallback are left out: they don't have
-// to be found.
+// Needs lists the distinct files the primary recipe must fetch. Parts with
+// embedded data as a fallback are left out: they don't have to be found.
 func (m *MRA) Needs() []Part {
 	seen := map[string]bool{}
 	var out []Part
@@ -341,7 +327,7 @@ func (m *MRA) Needs() []Part {
 				add(it.Children)
 				continue
 			}
-			if !it.Ref.External() || it.Data != nil {
+			if !it.Ref.IsExternal() || it.Data != nil {
 				continue
 			}
 			if k := it.Ref.String(); !seen[k] {
@@ -364,8 +350,8 @@ func splitZips(s string) []string {
 	return out
 }
 
-// strtoul parses like C strtoul: optional leading space and sign, then the
-// longest valid prefix. base 0 picks hex for 0x, octal for a leading 0.
+// strtoul parses like C strtoul: base 0 picks hex for 0x and octal for a
+// leading 0, and parsing stops at the first invalid character.
 func strtoul(s string, base int) uint32 {
 	s = strings.TrimLeft(s, " \t\r\n\v\f")
 	neg := false
@@ -373,8 +359,9 @@ func strtoul(s string, base int) uint32 {
 		neg = s[0] == '-'
 		s = s[1:]
 	}
+	hasHexPrefix := len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && digit(s[2]) < 16
 	switch {
-	case (base == 0 || base == 16) && len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && digit(s[2]) < 16:
+	case (base == 0 || base == 16) && hasHexPrefix:
 		s, base = s[2:], 16
 	case base == 0 && strings.HasPrefix(s, "0"):
 		base = 8
@@ -382,7 +369,7 @@ func strtoul(s string, base int) uint32 {
 		base = 10
 	}
 	var v uint64
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		d := digit(s[i])
 		if d >= base {
 			break
@@ -410,7 +397,11 @@ func digit(c byte) int {
 	return 99
 }
 
-// atoi parses like C atoi (decimal prefix, 0 when none).
+// maxAtoi is far above any real attribute value; atoi saturates there so a
+// crafted value can't wrap around.
+const maxAtoi = 1 << 30
+
+// atoi parses like C atoi.
 func atoi(s string) int {
 	s = strings.TrimLeft(s, " \t\r\n\v\f")
 	neg := false
@@ -420,7 +411,7 @@ func atoi(s string) int {
 	}
 	v := 0
 	for i := 0; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
-		v = v*10 + int(s[i]-'0')
+		v = min(v*10+int(s[i]-'0'), maxAtoi)
 	}
 	if neg {
 		return -v
@@ -428,12 +419,12 @@ func atoi(s string) int {
 	return v
 }
 
-// parseHex decodes embedded data: pairs of hex digits form bytes,
-// anything else separates them, and a lone digit is a byte of its own.
+// parseHex: pairs of hex digits form bytes, anything else separates them, and
+// a lone digit is a byte of its own.
 func parseHex(s string) []byte {
 	var out []byte
 	hi := -1
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		d := digit(s[i])
 		if d >= 16 {
 			d = -1
@@ -455,7 +446,6 @@ func parseHex(s string) []byte {
 	return out
 }
 
-// BaseName is the MRA's file name without folder and extension.
 func BaseName(mraPath string) string {
 	b := path.Base(strings.ReplaceAll(mraPath, "\\", "/"))
 	if i := strings.LastIndex(b, "."); i > 0 {
@@ -486,12 +476,12 @@ func charsetReader(charset string, input io.Reader) (io.Reader, error) {
 	return nil, fmt.Errorf("unsupported charset %q", charset)
 }
 
-// SetKind normalises the name of a kind of MAME set ("non-merged", "Merged",
-// "MAME 0.260 ROMs (non-merged)"...) to "merged", "nonmerged" or "split", or
-// "" when it names none of them.
-func SetKind(s string) string {
-	s = strings.ToLower(s)
-	s = strings.NewReplacer("-", "", "_", "", " ", "", ".", "").Replace(s)
+var setKindSeparators = strings.NewReplacer("-", "", "_", "", " ", "", ".", "")
+
+// NormalizeSetKind maps names like "non-merged" or "MAME 0.260 ROMs
+// (non-merged)" to "merged", "nonmerged" or "split", or "" for none.
+func NormalizeSetKind(s string) string {
+	s = setKindSeparators.Replace(strings.ToLower(s))
 	switch {
 	case strings.Contains(s, "nonmerged"):
 		return "nonmerged"

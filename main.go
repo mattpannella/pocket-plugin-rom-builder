@@ -1,7 +1,5 @@
 //go:build wasip1
 
-// Command plugin is the Arcade ROM Builder Pocket plugin (Extism, wasip1).
-// Everything that isn't Extism glue lives in internal/ and is tested natively.
 package main
 
 import (
@@ -23,28 +21,40 @@ const (
 	card           = "pocket"
 	settingsFile   = "pocket/Plugins/rom-builder/config.json"
 	recordFile     = "pocket/Plugins/rom-builder/built.json"
+	markerFile     = "pocket/Plugins/rom-builder/running"
 	stateVar       = "state"
 	continuePrompt = "continue"
 	continueYes    = "Continue"
 	continueNo     = "Stop"
 	userAgent      = "pocket-plugin-rom-builder/0.1"
-	// pupdate stops a plugin call after 5 minutes; stop starting new ROMs after this.
-	defaultBudget = 4 * time.Minute
+	defaultBudget  = 4 * time.Minute
 )
 
 //go:wasmimport extism:host/user print_msg
 func printMsg(uint64) uint64
 
+// println sends a line to the host's output. It deliberately shadows the
+// builtin, which writes to stderr where hosts don't show it.
 func println(msg string) {
 	mem := pdk.AllocateString(msg + "\n")
 	defer mem.Free()
 	printMsg(mem.Offset())
 }
 
-// hostHTTP sends requests through the Extism host (allowed_hosts applies).
 type hostHTTP struct{}
 
+var hasContacted bool
+
+// The runtime ends the whole call when a request can't connect, before the
+// plugin sees any error, so say what a failure here would mean first.
+const contactNotice = "Contacting archive.org. If the plugin stops with an error now, " +
+	"archive.org couldn't be reached: check your internet connection and run it again."
+
 func (hostHTTP) Get(url string, headers map[string]string) (archive.Response, error) {
+	if !hasContacted {
+		hasContacted = true
+		println(contactNotice)
+	}
 	req := pdk.NewHTTPRequest(pdk.MethodGet, url)
 	req.SetHeader("User-Agent", userAgent)
 	for k, v := range headers {
@@ -57,55 +67,24 @@ func (hostHTTP) Get(url string, headers map[string]string) (archive.Response, er
 	return archive.Response{Status: int(res.Status()), Body: res.Body()}, nil
 }
 
-// settings are the user's options, kept on the card so they travel with it.
-type settings struct {
-	// ArchiveItems are the archive.org items to fetch from, in order.
-	ArchiveItems []string `json:"archive_items"`
-	// ArchiveItem is the older single-item setting, still read.
-	ArchiveItem string `json:"archive_item,omitempty"`
-}
-
-func loadSettings() settings {
-	s := settings{ArchiveItems: archive.DefaultItems}
-	if data, err := wfs.ReadFile(settingsFile); err == nil {
-		var onCard settings
-		if json.Unmarshal(data, &onCard) == nil {
-			var items []string
-			for _, v := range onCard.ArchiveItems {
-				if v = strings.TrimSpace(v); v != "" {
-					items = append(items, v)
-				}
-			}
-			// an old file naming only the default item gets the new defaults
-			if v := strings.TrimSpace(onCard.ArchiveItem); len(items) == 0 && v != "" && v != archive.DefaultItem {
-				items = []string{v}
-			}
-			if len(items) > 0 {
-				s.ArchiveItems = items
-			}
-		} else {
-			println("Ignoring " + strings.TrimPrefix(settingsFile, card+"/") + ": it is not valid JSON.")
-		}
-	} else if !wfs.Exists(settingsFile) {
-		// write the defaults so users can find and change them
-		if data, err := json.MarshalIndent(s, "", "  "); err == nil {
-			_, _ = wfs.WriteFileAtomic(settingsFile, append(data, '\n'))
+// config.json is created with the defaults so users can find and change them.
+func archiveItems() []string {
+	file, err := wfs.ReadFile(settingsFile)
+	if err != nil {
+		file = nil
+		if !wfs.Exists(settingsFile) {
+			_, _ = wfs.WriteFileAtomic(settingsFile, runner.DefaultSettingsFile())
 		}
 	}
-	// host/test overrides (comma-separated)
-	for _, key := range []string{"archive_items", "archive_item"} {
-		if v, ok := pdk.GetConfig(key); ok {
-			if items := archive.ParseItems(v); len(items) > 0 {
-				s.ArchiveItems = items
-			}
-		}
+	items, invalid := runner.ArchiveItems(file, pdk.GetConfig)
+	if invalid {
+		println("Ignoring " + strings.TrimPrefix(settingsFile, card+"/") + ": it is not valid JSON.")
 	}
-	return s
+	return items
 }
 
 func newRunner() *runner.Runner {
-	s := loadSettings()
-	cfg := runner.Config{Card: card, Items: s.ArchiveItems, Budget: defaultBudget, Record: recordFile}
+	cfg := runner.Config{Card: card, Items: archiveItems(), Budget: defaultBudget, Record: recordFile}
 	if wfs.Mounted("host") {
 		cfg.CacheRoot = "host/cache"
 	} else {
@@ -120,7 +99,7 @@ func newRunner() *runner.Runner {
 		}
 	}
 	warn := func(s string) { println("    warning: " + s) }
-	return &runner.Runner{Cfg: cfg, HTTP: hostHTTP{}, Builder: newBuilder(warn), Log: println}
+	return &runner.Runner{Cfg: cfg, HTTP: hostHTTP{}, Builder: newBuilder(warn), Log: println, Start: callStart}
 }
 
 func saveState(st *runner.State) {
@@ -140,7 +119,6 @@ func loadState() *runner.State {
 	return &st
 }
 
-// step works through the queue and either finishes or asks to continue.
 func step(r *runner.Runner, st *runner.State) []byte {
 	if r.Work(st) {
 		r.Summary(st, false)
@@ -153,17 +131,28 @@ func step(r *runner.Runner, st *runner.State) []byte {
 		[]string{continueYes, continueNo})
 }
 
+var marker = runner.RunMarker(markerFile)
+
+var callStart time.Time
+
+// A call the runtime cuts off never gets here, so the run marker is left
+// behind for the next run to find.
 func output(msg []byte) int32 {
+	marker.End()
 	pdk.Output(msg)
 	return 0
 }
 
 //go:wasmexport start
 func start() int32 {
+	callStart = time.Now()
 	println("Arcade ROM Builder: building arcade ROMs from the MRA files on the SD card")
 	if !wfs.Mounted(card) {
 		println("The SD card isn't available to the plugin; nothing done.")
 		return output(protocol.Exit())
+	}
+	if marker.Begin() {
+		println(runner.InterruptedNotice)
 	}
 	r := newRunner()
 	st, err := r.Scan()
@@ -176,6 +165,7 @@ func start() int32 {
 
 //go:wasmexport handle_response
 func handleResponse() int32 {
+	callStart = time.Now()
 	msg, err := protocol.ParseHostMessage(pdk.Input())
 	if err != nil {
 		pdk.SetError(err)
@@ -186,9 +176,12 @@ func handleResponse() int32 {
 		println("Nothing in progress; run the plugin again.")
 		return output(protocol.Exit())
 	}
+	marker.Begin()
 	r := newRunner()
-	if msg.Kill || msg.Name != continuePrompt || msg.Value != continueYes {
-		println(fmt.Sprintf("Stopped with %d ROM(s) left; run the plugin again to finish (downloads so far are kept).", st.Remaining()))
+	keepGoing := !msg.Kill && msg.Name == continuePrompt && msg.Value == continueYes
+	if !keepGoing {
+		println(fmt.Sprintf("Stopped with %d ROM(s) left; run the plugin again to finish "+
+			"(downloads so far are kept).", st.Remaining()))
 		r.Summary(st, true)
 		pdk.RemoveVar(stateVar)
 		return output(protocol.Exit())

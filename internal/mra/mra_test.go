@@ -33,31 +33,36 @@ func TestRealMRAs(t *testing.T) {
 		{"Gauntlet (rev 14).mra", "gauntlet", "", 10, ""},
 	}
 	for _, c := range cases {
-		m := load(t, c.file)
-		if m.SetName != c.set {
-			t.Errorf("%s: setname %q", c.file, m.SetName)
-		}
-		if c.md5 != "" && m.MD5() != c.md5 {
-			t.Errorf("%s: md5 %q", c.file, m.MD5())
-		}
-		needs := m.Needs()
-		if len(needs) < c.minParts {
-			t.Errorf("%s: only %d parts", c.file, len(needs))
-		}
-		for _, p := range needs {
-			if p.Name == "" || len(p.Zips) == 0 || !p.HasCRC {
-				t.Errorf("%s: incomplete part %+v", c.file, p)
+		t.Run(c.file, func(t *testing.T) {
+			m := load(t, c.file)
+			if m.SetName != c.set {
+				t.Errorf("setname %q", m.SetName)
 			}
-		}
-		if c.zips != "" && strings.Join(needs[0].Zips, "|") != c.zips {
-			t.Errorf("%s: zips %v", c.file, needs[0].Zips)
-		}
+			if c.md5 != "" && m.ROMs[0].MD5 != c.md5 {
+				t.Errorf("md5 %q", m.ROMs[0].MD5)
+			}
+			needs := m.Needs()
+			if len(needs) < c.minParts {
+				t.Errorf("only %d parts", len(needs))
+			}
+			for _, p := range needs {
+				if p.Name == "" || len(p.Zips) == 0 || !p.HasCRC {
+					t.Errorf("incomplete part %+v", p)
+				}
+			}
+			if c.zips != "" && strings.Join(needs[0].Zips, "|") != c.zips {
+				t.Errorf("zips %v", needs[0].Zips)
+			}
+		})
 	}
 }
 
 func TestInterleavePartsAreIncluded(t *testing.T) {
 	m := load(t, "Gauntlet (rev 14).mra")
-	data, _ := os.ReadFile(filepath.Join("testdata", "Gauntlet (rev 14).mra"))
+	data, err := os.ReadFile(filepath.Join("testdata", "Gauntlet (rev 14).mra"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	// every named part in rom index 0 must be listed, including those inside <interleave>
 	if got, min := len(m.ROMs[0].Parts()), strings.Count(string(data), "<interleave"); got <= min {
 		t.Fatalf("expected parts from interleaves, got %d", got)
@@ -91,8 +96,8 @@ func TestSyntheticFeatures(t *testing.T) {
 	if m.Name != "Café Test" || m.SetName != "clone" {
 		t.Errorf("name %q set %q", m.Name, m.SetName)
 	}
-	if len(m.ROMs) != 2 || m.MD5() != "" || strings.Join(m.AcceptedMD5s(), ",") != "abcdef" {
-		t.Errorf("roms %d md5 %q accepted %v", len(m.ROMs), m.MD5(), m.AcceptedMD5s())
+	if len(m.ROMs) != 2 || m.ROMs[0].MD5 != "" || strings.Join(m.AcceptedMD5s(), ",") != "abcdef" {
+		t.Errorf("roms %d md5 %q accepted %v", len(m.ROMs), m.ROMs[0].MD5, m.AcceptedMD5s())
 	}
 	items := m.ROMs[0].Items
 	if len(items) != 6 {
@@ -101,7 +106,7 @@ func TestSyntheticFeatures(t *testing.T) {
 	if a := items[0]; a.Offset != 16 || a.Length != 16 || a.Repeat != 2 { // 020 is octal
 		t.Errorf("offset/length/repeat: %+v", a)
 	}
-	if f := items[1]; f.Ref.External() || string(f.Data) != "\xff" || f.Repeat != 16 {
+	if f := items[1]; f.Ref.IsExternal() || string(f.Data) != "\xff" || f.Repeat != 16 {
 		t.Errorf("embedded: %+v", f)
 	}
 	g := items[2]
@@ -177,6 +182,9 @@ func TestCNumbers(t *testing.T) {
 	if atoi("32bits") != 32 || atoi("x") != 0 || atoi(" -1") != -1 {
 		t.Error("atoi")
 	}
+	if atoi("99999999999999999999999") != maxAtoi || atoi("-99999999999999999999999") != -maxAtoi {
+		t.Error("atoi must saturate, not wrap")
+	}
 }
 
 func TestParseHex(t *testing.T) {
@@ -219,8 +227,8 @@ func TestSetKindsAndTypes(t *testing.T) {
 		"mame-0.260-roms-non-merged": "nonmerged", "MAME_0.224_ROMs_merged": "merged",
 		"mame-0.260-roms-split_202310": "split", "mame251": "",
 	} {
-		if got := SetKind(in); got != want {
-			t.Errorf("SetKind(%q) = %q, want %q", in, got, want)
+		if got := NormalizeSetKind(in); got != want {
+			t.Errorf("NormalizeSetKind(%q) = %q, want %q", in, got, want)
 		}
 	}
 	m, err := Parse([]byte(`<misterromdescription><rom index="0" zip="a.zip" type="merged|nonmerged|bogus"><part name="x"/></rom></misterromdescription>`))

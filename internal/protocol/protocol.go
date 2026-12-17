@@ -11,30 +11,22 @@ import (
 	"fmt"
 )
 
-// Exit ends the plugin run.
 func Exit() []byte { return []byte(`"Exit"`) }
 
-// Choice asks the user to pick one of choices.
 func Choice(name, query string, choices []string) []byte {
-	b, _ := json.Marshal(map[string]any{"Choice": map[string]any{"name": name, "query": query, "choices": choices}})
+	msg := map[string]any{"Choice": map[string]any{"name": name, "query": query, "choices": choices}}
+	b, _ := json.Marshal(msg)
 	return b
 }
 
-// Text asks the user for free text.
-func Text(name, query string) []byte {
-	b, _ := json.Marshal(map[string]any{"Text": map[string]any{"name": name, "query": query}})
-	return b
-}
-
-// HostMessage is the host's reply to a prompt.
 type HostMessage struct {
 	Kill  bool
 	Name  string
 	Value string
 }
 
-// ParseHostMessage decodes a HostMessage. pupdate sends Kill as the bare
-// string "Kill", the pocket-plugin README documents {"Kill": {}}; both are accepted.
+// ParseHostMessage accepts every Kill form: pupdate sends the bare string
+// "Kill", while the pocket-plugin README documents {"Kill": {}}.
 func ParseHostMessage(data []byte) (HostMessage, error) {
 	var raw any
 	if err := json.Unmarshal(data, &raw); err != nil {

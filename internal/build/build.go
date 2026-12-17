@@ -1,18 +1,24 @@
-// Package build is the seam between the plugin and whatever assembles ROMs.
-//
-// The plugin only talks to Builder. Two implementations are meant to fit it:
-//
-//   - internal/build/native: the plugin's own Go assembler. Used today.
-//   - any other assembler: wrap it in a type with these two methods and
-//     return it from newBuilder in the plugin's builder.go. Nothing else
-//     changes.
+// Package build is the seam between the plugin and whatever assembles ROMs
+// (internal/build/native today; see newBuilder in builder.go to swap it).
 package build
 
-import "github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
+import (
+	"errors"
 
-// Source hands the builder the bytes of one external part. It looks in the
-// part's zips in order, by CRC first and then by name, from the
-// cache or archive.org.
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
+)
+
+// ErrNotFound is wrapped by Source errors that mean the file doesn't exist in
+// any archive, as opposed to a failure to look (network, server errors).
+// Builders fall back to a part's embedded data only on ErrNotFound.
+var ErrNotFound = errors.New("not found")
+
+// MaxROM is the largest ROM a builder makes, and the largest file worth
+// fetching. MiSTer boards have at most 128 MiB of SDRAM, so no arcade ROM
+// comes near it; the cap stops a broken or crafted MRA (repeat="-1", a patch
+// at offset 0xFFFFFFF0) or a bad download from exhausting the plugin's memory.
+const MaxROM = 256 << 20
+
 type Source interface {
 	Fetch(p mra.Part) ([]byte, error)
 }
@@ -30,9 +36,8 @@ type SetKinds interface {
 	ForTypes(types []string) Source
 }
 
-// Result is a built ROM.
 type Result struct {
-	ROM []byte // the bytes to write, patches applied
+	ROM []byte // patches applied
 	// MD5 is what the MRA's md5 attribute is checked against: MiSTer hashes
 	// the data before patches are applied, so for a patched ROM it differs
 	// from the md5 of ROM.
@@ -41,16 +46,12 @@ type Result struct {
 	Recipe int
 }
 
-// Builder assembles the ROM an MRA describes.
 type Builder interface {
 	// Build assembles the ROM. When the MRA has several <rom index="0">
 	// recipes, it tries them in order of how well their type suits the
 	// source's archives (see SetKinds; document order otherwise) and returns
-	// the first whose md5 matches, or the first buildable one if none do. A part that can't be found is an
-	// error.
-	Build(mraXML []byte, mraPath string, src Source) (Result, error)
-
-	// ROMName is the file name the built ROM is written under. It must be the
-	// name cores' instance JSONs reference.
-	ROMName(m *mra.MRA, mraPath string) string
+	// the first whose md5 matches, or the first buildable one if none do.
+	// A part that can't be found is an error, and so is a ROM larger than
+	// any arcade ROM could be.
+	Build(mraXML []byte, src Source) (Result, error)
 }
