@@ -1,0 +1,38 @@
+# Build output (released as a GitHub asset, not committed)
+/plugin.wasm
+*.wasm
+/bin/
+/dist/
+
+# Things the plugin produces when run locally: built ROMs,
+# downloaded MAME zips and caches, half-written files
+*.rom
+*.zip
+*.part
+/cache/
+/out/
+
+# Go tooling
+*.test
+*.out
+coverage.*
+go.work
+go.work.sum
+
+# Local Claude Code / editor / OS files
+.claude/settings.local.json
+.claude/.cc-writes/
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+._*
+
+# Secrets
+.env
+.env.*
+
+# Local-only notes and test tools
+/docs/
+/_local/
