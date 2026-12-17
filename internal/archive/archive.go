@@ -223,7 +223,10 @@ func (c *Client) loadIndex() error {
 			return nil
 		}
 	}
-	c.log("Reading the file list of archive.org item %s...", c.item())
+	c.log("Downloading the file list of archive.org item %s...", c.item())
+	if c.Cache != "" {
+		c.log("    (it's large, so this can take a minute; it is saved for later runs)")
+	}
 	r, err := c.get(c.base()+"/metadata/"+url.PathEscape(c.item()), nil)
 	if err != nil {
 		return fmt.Errorf("could not reach archive.org: %w", err)
@@ -345,6 +348,7 @@ func (c *Client) fetch(p mra.Part) ([]byte, error) {
 		if p.Name == "" {
 			break
 		}
+		c.log("    downloading %s (%s)", p.Name, z)
 		b, err := c.fetchMember(z, p.Name)
 		if err != nil {
 			return nil, err

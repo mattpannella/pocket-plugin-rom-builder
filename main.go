@@ -34,8 +34,7 @@ const (
 //go:wasmimport extism:host/user print_msg
 func printMsg(uint64) uint64
 
-// println sends a line to the host's output. It deliberately shadows the
-// builtin, which writes to stderr where hosts don't show it.
+// println sends a line to the host's output
 func println(msg string) {
 	mem := pdk.AllocateString(msg + "\n")
 	defer mem.Free()
@@ -46,10 +45,10 @@ type hostHTTP struct{}
 
 var hasContacted bool
 
-// The runtime ends the whole call when a request can't connect, before the
-// plugin sees any error, so say what a failure here would mean first.
-const contactNotice = "Contacting archive.org. If the plugin stops with an error now, " +
-	"archive.org couldn't be reached: check your internet connection and run it again."
+// show an error if archive.org can't be reached
+const contactNotice = "Contacting archive.org.\n" +
+	"If the plugin stops with an error now, archive.org couldn't be reached:\n" +
+	"check your internet connection and run it again."
 
 func (hostHTTP) Get(url string, headers map[string]string) (archive.Response, error) {
 	if !hasContacted {
@@ -136,8 +135,10 @@ var marker = runner.RunMarker(markerFile)
 
 var callStart time.Time
 
-// A call the runtime cuts off never gets here, so the run marker is left
-// behind for the next run to find.
+// Every call that finishes normally returns through output, which deletes the
+// run marker. if the runtime kills a call partway through, output never runs
+// and the marker stays on the card, so the next run knows the last one was
+// interrupted.
 func output(msg []byte) int32 {
 	marker.End()
 	pdk.Output(msg)

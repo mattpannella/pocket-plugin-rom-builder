@@ -45,7 +45,7 @@ func TestFind(t *testing.T) {
 		"Assets/dkong/common/._Donkey Kong.mra":         "",
 		"Assets/dkong/common/.hidden/x.mra":             "",
 		"Assets/dkong/common/notes.txt":                 "",
-		"Assets/dkong/Mazamars.dkong/x.mra":             "", // not under common
+		"Assets/dkong/Mazamars.dkong/x.mra":             "",
 		"Assets/galaga/common/Galaga.mra":               "",
 		"Assets/empty/README":                           "",
 	})
@@ -56,6 +56,7 @@ func TestFind(t *testing.T) {
 	want := []Job{
 		{"pocket/Assets/dkong/common/Donkey Kong.mra", "dkong", "pocket/Assets/dkong/common"},
 		{"pocket/Assets/dkong/common/mra/alt/Donkey Kong 2.MRA", "dkong", "pocket/Assets/dkong/common"},
+		{"pocket/Assets/dkong/Mazamars.dkong/x.mra", "dkong", "pocket/Assets/dkong/common"},
 		{"pocket/Assets/galaga/common/Galaga.mra", "galaga", "pocket/Assets/galaga/common"},
 	}
 	if len(jobs) != len(want) {
@@ -116,41 +117,68 @@ func TestROMName(t *testing.T) {
 	}
 }
 
-func TestUpToDate(t *testing.T) {
+func TestNeedsBuild(t *testing.T) {
 	card(t, map[string]string{"Assets/a/common/x.rom": "rom"})
 	target := "pocket/Assets/a/common/x.rom"
 	mraV1, mraV2 := []byte("<mra v1/>"), []byte("<mra v2/>")
-	good := MD5([]byte("rom"))
 	empty := LoadRecord("")
 
-	if !UpToDate(target, mraV1, []string{"bad", good}, empty) {
-		t.Error("a ROM matching the MRA md5 is up to date")
+	if NeedsBuild(target, mraV1, empty) {
+		t.Error("a ROM the plugin didn't build is left alone")
 	}
-	if UpToDate(target, mraV1, []string{"bad"}, empty) {
-		t.Error("a ROM with the wrong md5 must be rebuilt")
-	}
-	if !UpToDate(target, mraV1, nil, empty) {
-		t.Error("an unverifiable ROM the plugin didn't build is left alone")
-	}
-	if UpToDate("pocket/Assets/a/common/missing.rom", mraV1, nil, empty) {
+	if !NeedsBuild("pocket/Assets/a/common/missing.rom", mraV1, empty) {
 		t.Error("a missing ROM must be built")
 	}
 
-	// a patched ROM never matches the MRA md5; the record vouches for it
 	rec := LoadRecord("pocket/Plugins/rom-builder/built.json")
 	rec.Set(target, mraV1, []byte("rom"))
 	if err := rec.Save(); err != nil {
 		t.Fatal(err)
 	}
 	rec = LoadRecord("pocket/Plugins/rom-builder/built.json")
-	if !UpToDate(target, mraV1, []string{"pre-patch-md5"}, rec) {
+	if NeedsBuild(target, mraV1, rec) {
 		t.Error("the plugin's own build of this MRA is up to date")
 	}
-	if UpToDate(target, mraV2, []string{"pre-patch-md5"}, rec) || UpToDate(target, mraV2, nil, rec) {
-		t.Error("a changed MRA must be rebuilt")
+	if !NeedsBuild(target, mraV2, rec) {
+		t.Error("the plugin's own build of a changed MRA must be rebuilt")
 	}
 	rec.Set(target, mraV1, []byte("other"))
-	if UpToDate(target, mraV1, nil, rec) {
-		t.Error("a ROM changed since the plugin built it must be rebuilt")
+	if NeedsBuild(target, mraV2, rec) {
+		t.Error("a ROM replaced since the plugin built it is left alone")
+	}
+	rec.Set("pocket/Assets/a/common/gone.rom", mraV1, []byte("rom"))
+	if !NeedsBuild("pocket/Assets/a/common/gone.rom", mraV1, rec) {
+		t.Error("a deleted ROM the plugin built must be rebuilt")
+	}
+}
+
+func TestTargetFromInstanceJSON(t *testing.T) {
+	inst := func(dataPath, file string) string {
+		return `{"instance":{"data_path":"` + dataPath + `","data_slots":[{"id":0,"filename":"x.bin"},{"id":1,"filename":"` + file + `"}]}}`
+	}
+	card(t, map[string]string{
+		"Assets/p/core/Game.mra":    "",
+		"Assets/p/core/Game.json":   inst("", "game.rom"),
+		"Assets/p/core/Sub.mra":     "",
+		"Assets/p/core/Sub.json":    inst("arcade/", "sub.rom"),
+		"Assets/p/core/Escape.mra":  "",
+		"Assets/p/core/Escape.json": inst("../../", "evil.rom"),
+		"Assets/p/core/NoJSON.mra":  "",
+	})
+	m := &mra.MRA{SetName: "setname"}
+	common := "pocket/Assets/p/common"
+	for mraPath, want := range map[string]string{
+		"pocket/Assets/p/core/Game.mra":   common + "/game.rom",
+		"pocket/Assets/p/core/Sub.mra":    common + "/arcade/sub.rom",
+		"pocket/Assets/p/core/Escape.mra": common + "/setname.rom",
+		"pocket/Assets/p/core/NoJSON.mra": common + "/setname.rom",
+	} {
+		if got := Target(common, mraPath, m); got != want {
+			t.Errorf("Target(%s) = %s, want %s", mraPath, got, want)
+		}
+	}
+	jobs, _, err := Find("pocket")
+	if err != nil || len(jobs) != 4 || jobs[0].CommonDir != common {
+		t.Fatalf("Find: %+v %v", jobs, err)
 	}
 }

@@ -20,7 +20,8 @@ type Job struct {
 	CommonDir string // where the ROM goes
 }
 
-// Find lists every .mra under <card>/Assets/*/common, at any depth, sorted.
+// Find lists every .mra under <card>/Assets/<platform>, at any depth, sorted.
+// Cores ship them next to their instance JSONs; the ROMs go in common.
 // It also returns the folders it couldn't read, so their MRAs aren't skipped
 // silently.
 func Find(card string) (jobs []Job, unreadable []string, err error) {
@@ -36,11 +37,9 @@ func Find(card string) (jobs []Job, unreadable []string, err error) {
 		if !p.IsDir() || hidden(p.Name()) {
 			continue
 		}
-		common := assets + "/" + p.Name() + "/common"
-		if !wfs.IsDir(common) {
-			continue
-		}
-		unreadable = append(unreadable, walk(common, func(file string) {
+		platform := assets + "/" + p.Name()
+		common := platform + "/common"
+		unreadable = append(unreadable, walk(platform, func(file string) {
 			jobs = append(jobs, Job{MRA: file, Platform: p.Name(), CommonDir: common})
 		})...)
 	}
@@ -70,6 +69,46 @@ func walk(dir string, found func(string)) (unreadable []string) {
 
 // hidden is true for dot files, which include macOS "._" resource files.
 func hidden(name string) bool { return strings.HasPrefix(name, ".") }
+
+// Target is where an MRA's ROM goes: the .rom file named by the instance JSON
+// next to the MRA (same name, .json), else ROMName, in commonDir.
+func Target(commonDir, mraPath string, m *mra.MRA) string {
+	if name, ok := instanceROM(strings.TrimSuffix(mraPath, path.Ext(mraPath)) + ".json"); ok {
+		return commonDir + "/" + name
+	}
+	return commonDir + "/" + ROMName(m, mraPath)
+}
+
+// instanceROM returns the .rom data slot of an instance JSON, as a path under
+// common. Anything that would leave common is ignored.
+func instanceROM(file string) (string, bool) {
+	data, err := wfs.ReadFile(file)
+	if err != nil {
+		return "", false
+	}
+	var doc struct {
+		Instance struct {
+			DataPath  string `json:"data_path"`
+			DataSlots []struct {
+				Filename string `json:"filename"`
+			} `json:"data_slots"`
+		} `json:"instance"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return "", false
+	}
+	for _, s := range doc.Instance.DataSlots {
+		if !strings.EqualFold(path.Ext(s.Filename), ".rom") {
+			continue
+		}
+		name := path.Clean(strings.ReplaceAll(path.Join(doc.Instance.DataPath, s.Filename), "\\", "/"))
+		if name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") {
+			return "", false
+		}
+		return name, true
+	}
+	return "", false
+}
 
 // ROMName is the file name cores' instance JSONs expect for an MRA's ROM.
 func ROMName(m *mra.MRA, mraPath string) string {
@@ -152,22 +191,19 @@ func (r *Record) Save() error {
 	return err
 }
 
-// UpToDate reports whether target already holds a good ROM for this MRA:
-//   - its md5 is one the MRA accepts, or
-//   - the record says the plugin built exactly this file from exactly this MRA, or
-//   - the MRA has no md5 and the plugin didn't build the file: it was put
-//     there some other way and can't be checked, so it is left alone.
-func UpToDate(target string, mraData []byte, accepted []string, rec *Record) bool {
+// NeedsBuild reports whether the plugin should (re)build target. It only ever
+// replaces its own builds: a file someone else put there, or one replaced
+// since the plugin wrote it, is left alone. Otherwise the plugin and another
+// updater (pupdate re-downloads files whose CRC doesn't match its archive)
+// would overwrite each other's copy on every run.
+func NeedsBuild(target string, mraData []byte, rec *Record) bool {
+	e, built := rec.Built[target]
+	if !built {
+		return !wfs.Exists(target)
+	}
 	data, err := wfs.ReadFile(target)
 	if err != nil {
-		return false
-	}
-	sum := MD5(data)
-	if slices.Contains(accepted, sum) {
 		return true
 	}
-	if e, built := rec.Built[target]; built {
-		return e.ROMMD5 == sum && e.MRAMD5 == MD5(mraData)
-	}
-	return len(accepted) == 0
+	return MD5(data) == e.ROMMD5 && MD5(mraData) != e.MRAMD5
 }

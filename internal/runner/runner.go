@@ -123,14 +123,14 @@ func (r *Runner) Scan() (*State, error) {
 			continue
 		}
 		claimed[target] = j.MRA
-		if scan.UpToDate(target, data, m.AcceptedMD5s(), r.rec()) {
+		if !scan.NeedsBuild(target, data, r.rec()) {
 			st.UpToDate++
 			continue
 		}
 		st.Jobs = append(st.Jobs, j)
 	}
 	if st.Total == 0 {
-		r.log("No MRA files found under Assets/<platform>/common on the SD card; nothing to do.")
+		r.log("No MRA files found under Assets on the SD card; nothing to do.")
 	} else {
 		r.log("Found %d MRA file(s) for %d platform(s): %d up to date, %d to build.",
 			st.Total, len(platforms), st.UpToDate, len(st.Jobs))
@@ -242,7 +242,7 @@ func (r *Runner) Summary(st *State, stopped bool) {
 }
 
 func (r *Runner) target(j scan.Job, m *mra.MRA) string {
-	return j.CommonDir + "/" + scan.ROMName(m, j.MRA)
+	return scan.Target(j.CommonDir, j.MRA, m)
 }
 
 func display(p string) string {

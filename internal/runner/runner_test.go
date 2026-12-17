@@ -314,3 +314,24 @@ func TestBudgetCountsFromCallStart(t *testing.T) {
 		t.Fatalf("a call already past its budget should stop after one ROM: %+v", st)
 	}
 }
+
+func TestROMsFromElsewhereAreLeftAlone(t *testing.T) {
+	e := setup(t)
+	e.game(t, "dkong", "dkong", true)
+	e.game(t, "galaga", "galaga", true)
+	e.write(t, "Assets/dkong/common/dkong.rom", "from another updater")
+
+	st := run(e.runner())
+	got, _ := os.ReadFile(filepath.Join(e.card, "Assets/dkong/common/dkong.rom"))
+	if st.Built != 1 || st.UpToDate != 1 || string(got) != "from another updater" {
+		t.Fatalf("%+v %q", st, got)
+	}
+
+	// another updater replaces a ROM the plugin built: it is theirs now
+	e.write(t, "Assets/galaga/common/galaga.rom", "replaced")
+	st = run(e.runner())
+	got, _ = os.ReadFile(filepath.Join(e.card, "Assets/galaga/common/galaga.rom"))
+	if st.Built != 0 || string(got) != "replaced" {
+		t.Fatalf("second run: %+v %q", st, got)
+	}
+}
