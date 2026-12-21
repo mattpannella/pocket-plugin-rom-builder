@@ -12,12 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/archive"
-	"github.com/mattpannella/pocket-plugin-rom-builder/internal/build"
-	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
-	"github.com/mattpannella/pocket-plugin-rom-builder/internal/scan"
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/build/native"
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/record"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
 
@@ -46,31 +44,6 @@ func (f *fakeHTTP) Get(u string, _ map[string]string) (archive.Response, error) 
 	return archive.Response{Status: 404}, nil
 }
 
-// concat is a stand-in builder: the ROM is the parts, in order.
-type concat struct{}
-
-// An optional trailing <patch> is applied after the md5, as MiSTer does.
-func (concat) Build(xml []byte, src build.Source) (build.Result, error) {
-	m, err := mra.Parse(xml)
-	if err != nil {
-		return build.Result{}, err
-	}
-	var out []byte
-	for _, p := range m.ROMs[0].Parts() {
-		b, err := src.Fetch(p)
-		if err != nil {
-			return build.Result{}, err
-		}
-		out = append(out, b...)
-	}
-	res := build.Result{MD5: scan.MD5(out)}
-	for _, p := range m.ROMs[0].Patches {
-		copy(out[p.Offset:], p.Data)
-	}
-	res.ROM = out
-	return res, nil
-}
-
 func mraDoc(set, zipName, md5 string, parts map[string][]byte, order []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<misterromdescription><setname>%s</setname><rom index=\"0\" zip=\"%s\" md5=\"%s\">", set, zipName, md5)
@@ -90,9 +63,8 @@ type env struct {
 func setup(t *testing.T) *env {
 	t.Helper()
 	e := &env{card: t.TempDir(), host: t.TempDir(), http: &fakeHTTP{zips: map[string]map[string][]byte{}}}
-	wfs.Mount("pocket", e.card)
-	wfs.Mount("host", e.host)
-	t.Cleanup(func() { wfs.Unmount("pocket"); wfs.Unmount("host") })
+	t.Cleanup(wfs.Mount("pocket", e.card))
+	t.Cleanup(wfs.Mount("host", e.host))
 	return e
 }
 
@@ -111,17 +83,18 @@ func (e *env) runner() *Runner {
 	return &Runner{
 		Cfg:     Config{Card: "pocket", CacheRoot: "host/cache", Record: "pocket/Plugins/rom-builder/built.json"},
 		HTTP:    e.http,
-		Builder: concat{},
+		Builder: native.Builder{},
 		Log:     func(s string) { e.logs = append(e.logs, s) },
 	}
 }
 
 // game adds a zip with parts to the fake archive and an MRA for it to the card.
 func (e *env) game(t *testing.T, platform, set string, goodMD5 bool) []byte {
+	t.Helper()
 	parts := map[string][]byte{"a.bin": []byte(set + "-A"), "b.bin": []byte(set + "-B")}
 	e.http.zips[set+".zip"] = parts
 	rom := append(append([]byte{}, parts["a.bin"]...), parts["b.bin"]...)
-	md5 := scan.MD5(rom)
+	md5 := record.MD5(rom)
 	if !goodMD5 {
 		md5 = strings.Repeat("0", 32)
 	}
@@ -134,9 +107,8 @@ func run(r *Runner) *State {
 	if err != nil {
 		panic(err)
 	}
-	for !r.Work(st) {
-	}
-	r.Summary(st, false)
+	r.Work(st)
+	r.Summary(st)
 	return st
 }
 
@@ -201,47 +173,11 @@ func TestMissingFileFailsOnlyThatGame(t *testing.T) {
 	}
 }
 
-func TestBudgetPausesAndResumes(t *testing.T) {
-	e := setup(t)
-	for _, s := range []string{"a", "b", "c"} {
-		e.game(t, "p", s, true)
-	}
-	clock := time.Unix(0, 0)
-	r := e.runner()
-	r.Cfg.Budget = time.Minute
-	r.Now = func() time.Time { clock = clock.Add(40 * time.Second); return clock }
-	st, _ := r.Scan()
-	if r.Work(st) {
-		t.Fatal("expected a pause before the queue was empty")
-	}
-	if st.Remaining() == 0 || st.Built == 0 {
-		t.Fatalf("after first slice: %+v", st)
-	}
-	// the plugin keeps the state as JSON between calls and builds a new Runner
-	data, err := json.Marshal(st)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var resumed State
-	if err := json.Unmarshal(data, &resumed); err != nil {
-		t.Fatal(err)
-	}
-	r = e.runner()
-	for !r.Work(&resumed) {
-	}
-	if resumed.Net.Requests == 0 {
-		t.Error("network totals were lost across the pause")
-	}
-	if resumed.Built != 3 || resumed.Remaining() != 0 {
-		t.Fatalf("after resume: %+v", resumed)
-	}
-}
-
 func TestPatchedROMIsNotRebuiltEveryRun(t *testing.T) {
 	e := setup(t)
 	parts := map[string][]byte{"a.bin": []byte("AAAA")}
 	e.http.zips["p.zip"] = parts
-	doc := mraDoc("p", "p.zip", scan.MD5([]byte("AAAA")), parts, []string{"a.bin"})
+	doc := mraDoc("p", "p.zip", record.MD5([]byte("AAAA")), parts, []string{"a.bin"})
 	doc = strings.Replace(doc, "</rom>", `<patch offset="1">42</patch></rom>`, 1)
 	e.write(t, "Assets/x/common/p.mra", doc)
 
@@ -278,7 +214,7 @@ func TestSameFileFromTwoMRAsIsBuiltOnce(t *testing.T) {
 	// a second MRA (another region) that makes the same file name
 	jp := map[string][]byte{"a.bin": []byte("jp-A")}
 	e.http.zips["airduelj.zip"] = jp
-	e.write(t, "Assets/m72/common/zz Air Duel (Japan).mra", mraDoc("airduel", "airduelj.zip", scan.MD5(jp["a.bin"]), jp, []string{"a.bin"}))
+	e.write(t, "Assets/m72/common/zz Air Duel (Japan).mra", mraDoc("airduel", "airduelj.zip", record.MD5(jp["a.bin"]), jp, []string{"a.bin"}))
 
 	for i := range 2 {
 		st := run(e.runner())
@@ -292,26 +228,6 @@ func TestSameFileFromTwoMRAsIsBuiltOnce(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(e.card, "Assets/m72/common/airduel.rom"))
 	if !bytes.Equal(got, world) {
 		t.Errorf("rom %q, want the first MRA's", got)
-	}
-}
-
-func TestBudgetCountsFromCallStart(t *testing.T) {
-	e := setup(t)
-	for _, s := range []string{"a", "b"} {
-		e.game(t, "p", s, true)
-	}
-	start := time.Unix(0, 0)
-	later := start.Add(2 * time.Minute) // e.g. scanning a big card took that long
-	r := e.runner()
-	r.Cfg.Budget = time.Minute
-	r.Now = func() time.Time { return later }
-	r.Start = start
-	st, err := r.Scan()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.Work(st) || st.Built != 1 {
-		t.Fatalf("a call already past its budget should stop after one ROM: %+v", st)
 	}
 }
 

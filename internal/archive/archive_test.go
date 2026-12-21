@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mattpannella/pocket-plugin-rom-builder/internal/build"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
@@ -27,9 +26,8 @@ const folder = "MAME 0.260 ROMs (non-merged)/MAME 0.260 ROMs (non-merged)"
 
 type fakeArchive struct {
 	zips        map[string][]byte // zip name → bytes
-	noMembers   bool              // member fetches 404 (forces whole-zip downloads)
+	noMembers   bool              // archive.org can't find any file by name
 	ignoreRange bool
-	always206   bool // answer 206 even without a Range header
 	log         []string
 }
 
@@ -98,9 +96,6 @@ func (f *fakeArchive) Get(u string, headers map[string]string) (Response, error)
 			// archive.org's real answer for a file that isn't in the zip
 			return Response{503, []byte("cmd: unzip -p 'x.zip' 'y' failed with exit status: 11")}, nil
 		}
-		if f.always206 && headers["Range"] == "" {
-			return Response{206, data}, nil
-		}
 		if rg := headers["Range"]; rg != "" && !f.ignoreRange {
 			var a, b int
 			if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &a, &b); err != nil {
@@ -128,9 +123,9 @@ func part(zips, name string, data []byte) mra.Part {
 }
 
 func host(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
-	wfs.Mount("host", dir)
-	t.Cleanup(func() { wfs.Unmount("host") })
+	t.Cleanup(wfs.Mount("host", dir))
 	return dir
 }
 
@@ -162,41 +157,6 @@ func TestMemberFetchAndCache(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "cache", DefaultItem, "index.json")); err != nil {
 		t.Error(err)
-	}
-}
-
-func TestRenamedFileFallsBackToWholeZipByCRC(t *testing.T) {
-	host(t)
-	want := []byte("the real data")
-	fa := &fakeArchive{zips: map[string][]byte{
-		// MAME renamed old.bin to new.bin; the MRA still says old.bin
-		"game.zip": makeZip(t, map[string][]byte{"new.bin": want, "other.bin": []byte("x")}),
-	}}
-	c := &Client{HTTP: fa, Cache: CacheDir("host/cache", ""), Chunk: 100, Sleep: func(time.Duration) { t.Fatal("a missing member must not be retried") }}
-	got, err := c.Fetch(part("game.zip", "old.bin", want))
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("got %q, %v", got, err)
-	}
-	size := len(fa.zips["game.zip"])
-	if wantChunks := (size + 99) / 100; fa.count("bytes=") != wantChunks {
-		t.Errorf("expected %d range requests, log: %v", wantChunks, fa.log)
-	}
-	// the other file in that zip now comes from the cached zip
-	fa.log = nil
-	if _, err := c.Fetch(part("game.zip", "other.bin", []byte("x"))); err != nil || len(fa.log) != 0 {
-		t.Errorf("expected cached zip use: %v %v", err, fa.log)
-	}
-}
-
-func TestServerIgnoringRange(t *testing.T) {
-	host(t)
-	want := []byte("payload")
-	fa := &fakeArchive{noMembers: true, ignoreRange: true, zips: map[string][]byte{
-		"g.zip": makeZip(t, map[string][]byte{"p.bin": want}),
-	}}
-	c := &Client{HTTP: fa, Cache: CacheDir("host/cache", ""), Chunk: 10}
-	if got, err := c.Fetch(part("g.zip", "p.bin", want)); err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("got %q, %v", got, err)
 	}
 }
 
@@ -280,8 +240,8 @@ func TestMergedStyleNames(t *testing.T) {
 	if got, err := c.Fetch(part("parent.zip", "clone/x.bin", x)); err != nil || !bytes.Equal(got, x) {
 		t.Fatalf("non-merged: got %q, %v", got, err)
 	}
-	if c.Stats.WholeZips != 0 {
-		t.Errorf("downloaded %d whole zips", c.Stats.WholeZips)
+	if n := fa.count("bytes="); n != 0 {
+		t.Errorf("%d range requests: %v", n, fa.log)
 	}
 	// merged set: the file really is in a folder of the parent's zip
 	fa = &fakeArchive{zips: map[string][]byte{
@@ -340,11 +300,10 @@ func TestChainKinds(t *testing.T) {
 	if got := strings.Join(ch.Kinds(), ","); got != "nonmerged,merged" {
 		t.Errorf("kinds %q", got)
 	}
-	re := ch.ForTypes([]string{"merged"}).(Chain)
-	if re[0] != m || re[1] != n {
+	if re, ok := ch.ForTypes([]string{"merged"}).(Chain); !ok || re[0] != m || re[1] != n {
 		t.Errorf("ForTypes(merged) did not put the merged archive first")
 	}
-	if re := ch.ForTypes([]string{"split"}).(Chain); re[0] != n || re[1] != m {
+	if re, ok := ch.ForTypes([]string{"split"}).(Chain); !ok || re[0] != n || re[1] != m {
 		t.Errorf("ForTypes(split) changed the order")
 	}
 }
@@ -377,49 +336,5 @@ func TestMissingItemIsSkipped(t *testing.T) {
 				t.Errorf("%d warnings about the item, want 1: %v", warnings, logs)
 			}
 		})
-	}
-}
-
-func TestZipTooBigIsNotDownloaded(t *testing.T) {
-	fa := &fakeArchive{}
-	c := &Client{HTTP: fa, index: map[string]entry{"big.zip": {Path: "big.zip", Size: maxZip + 1}}}
-	if err := c.downloadZip("big.zip"); err == nil || len(fa.log) != 0 {
-		t.Fatalf("err %v after %d requests, want an error and no requests", err, len(fa.log))
-	}
-}
-
-func TestUnknownSizeZipIsOneRequest(t *testing.T) {
-	data := makeZip(t, map[string][]byte{"a.bin": []byte("A")})
-	fa := &fakeArchive{zips: map[string][]byte{"g.zip": data}, always206: true}
-	c := &Client{HTTP: fa, index: map[string]entry{"g.zip": {Path: folder + "/g.zip"}}}
-	if err := c.downloadZip("g.zip"); err == nil || len(fa.log) != 1 {
-		t.Fatalf("err %v after %d requests, want an error after 1", err, len(fa.log))
-	}
-}
-
-func TestOversizedMemberIsRefused(t *testing.T) {
-	data := []byte("tiny")
-	var buf bytes.Buffer
-	w := zip.NewWriter(&buf)
-	f, err := w.CreateRaw(&zip.FileHeader{
-		Name: "a.bin", Method: zip.Store, CRC32: crc32.ChecksumIEEE(data),
-		CompressedSize64: uint64(len(data)), UncompressedSize64: build.MaxROM + 1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := &Client{open: &openZip{name: zipKey("g.zip"), zr: zr}}
-	if b, ok := c.fromCachedZip("g.zip", part("g.zip", "a.bin", data), true); ok {
-		t.Fatalf("read %d bytes from a member claiming %d", len(b), build.MaxROM+1)
 	}
 }

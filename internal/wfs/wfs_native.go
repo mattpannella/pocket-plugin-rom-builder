@@ -14,17 +14,21 @@ var (
 	mounts = map[string]string{}
 )
 
-// Mount maps a mount name to a real directory (native builds, for tests).
-func Mount(name, dir string) {
+// Mount maps a mount name to a real directory, for tests. restore undoes it.
+func Mount(name, dir string) (restore func()) {
 	mu.Lock()
 	defer mu.Unlock()
+	old, had := mounts[name]
 	mounts[name] = dir
-}
-
-func Unmount(name string) {
-	mu.Lock()
-	defer mu.Unlock()
-	delete(mounts, name)
+	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if had {
+			mounts[name] = old
+		} else {
+			delete(mounts, name)
+		}
+	}
 }
 
 func Mounted(name string) bool {

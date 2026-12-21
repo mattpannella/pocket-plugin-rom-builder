@@ -239,3 +239,38 @@ func TestSetKindsAndTypes(t *testing.T) {
 		t.Errorf("types %q", got)
 	}
 }
+
+func addSeeds(f *testing.F) {
+	f.Helper()
+	files, err := filepath.Glob(filepath.Join("testdata", "*.mra"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	for _, name := range files {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(data)
+	}
+	f.Add([]byte(`<misterromdescription><rom index="0" zip="a.zip|b.zip" md5="none"><part name="x" crc="0x1" offset="010" length="0x10" repeat="2"/><patch offset="4">01 2</patch></rom></misterromdescription>`))
+	f.Add([]byte(`<misterromdescription><rom index="0" zip="a.zip"><interleave output="16"><part name="a" map="01"/><part name="b" map="10"/></interleave></rom></misterromdescription>`))
+}
+
+func FuzzParse(f *testing.F) {
+	addSeeds(f)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		m, err := Parse(data)
+		if err != nil {
+			return
+		}
+		if len(m.ROMs) == 0 {
+			t.Fatal("parsed an MRA with no recipe")
+		}
+		m.Needs()
+		m.AcceptedMD5s()
+		for _, r := range m.ROMs {
+			r.Parts()
+		}
+	})
+}

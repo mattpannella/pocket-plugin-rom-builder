@@ -3,54 +3,45 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"path"
-	"slices"
 	"strings"
-	"time"
 
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/archive"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/build"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/record"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/scan"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
 
 type Config struct {
 	Card      string
-	CacheRoot string        // "" keeps downloads in memory
-	Items     []string      // nil = archive.DefaultItems
-	Base      string        // "" = archive.DefaultBase
-	Budget    time.Duration // work time per call before asking to continue; 0 = unlimited
-	Record    string        // "" = don't keep a record of built ROMs
+	CacheRoot string   // "" keeps downloads in memory
+	Items     []string // nil = archive.DefaultItems
+	Base      string   // "" = archive.DefaultBase
+	Record    string   // "" = don't keep a record of built ROMs
 }
 
-// State is kept between plugin calls as an Extism var.
 type State struct {
-	Jobs     []scan.Job    `json:"jobs"`
-	Next     int           `json:"next"`
-	Total    int           `json:"total"`
-	UpToDate int           `json:"up_to_date"`
-	Built    int           `json:"built"`
-	Failed   []string      `json:"failed"`
-	Skipped  []string      `json:"skipped,omitempty"`
-	Net      archive.Stats `json:"net"`
+	Jobs     []scan.Job
+	Total    int
+	UpToDate int
+	Built    int
+	Failed   []string
+	Skipped  []string
+	Net      archive.Stats
 }
-
-func (s *State) Remaining() int { return len(s.Jobs) - s.Next }
 
 type Runner struct {
 	Cfg     Config
 	HTTP    archive.HTTP
 	Builder build.Builder
 	Log     func(string)
-	Now     func() time.Time
-	// Start is when the plugin call began; the time budget counts from it,
-	// so the scan before Work is included. Zero means "when Work starts".
-	Start time.Time
 
 	chain  archive.Chain
-	record *scan.Record
+	record *record.Record
 }
 
 func (r *Runner) log(format string, args ...any) {
@@ -59,16 +50,12 @@ func (r *Runner) log(format string, args ...any) {
 	}
 }
 
-func (r *Runner) now() time.Time {
-	if r.Now == nil {
-		return time.Now()
-	}
-	return r.Now()
-}
-
-func (r *Runner) rec() *scan.Record {
+func (r *Runner) rec() *record.Record {
 	if r.record == nil {
-		r.record = scan.LoadRecord(r.Cfg.Record)
+		var err error
+		if r.record, err = record.Load(r.Cfg.Record); err != nil {
+			r.log("Warning: %v; ignoring %s.", err, display(r.Cfg.Record))
+		}
 	}
 	return r.record
 }
@@ -107,23 +94,19 @@ func (r *Runner) Scan() (*State, error) {
 	claimed := map[string]string{}
 	for _, j := range jobs {
 		platforms[j.Platform] = true
-		data, err := wfs.ReadFile(j.MRA)
-		var m *mra.MRA
-		if err == nil {
-			m, err = mra.Parse(data)
-		}
+		data, m, err := readMRA(j.MRAPath)
 		if err != nil {
-			st.Failed = append(st.Failed, fmt.Sprintf("%s: %v", display(j.MRA), err))
+			st.Failed = append(st.Failed, fmt.Sprintf("%s: %v", display(j.MRAPath), err))
 			continue
 		}
-		target := r.target(j, m)
+		target := scan.Target(j.CommonDir, j.MRAPath, m)
 		if other, dup := claimed[target]; dup {
 			st.Skipped = append(st.Skipped, fmt.Sprintf("%s: makes the same file as %s (%s); only that one is built",
-				display(j.MRA), display(other), path.Base(target)))
+				display(j.MRAPath), display(other), path.Base(target)))
 			continue
 		}
-		claimed[target] = j.MRA
-		if !scan.NeedsBuild(target, data, r.rec()) {
+		claimed[target] = j.MRAPath
+		if !r.rec().NeedsBuild(target, data) {
 			st.UpToDate++
 			continue
 		}
@@ -141,25 +124,12 @@ func (r *Runner) Scan() (*State, error) {
 	return st, nil
 }
 
-// Work builds ROMs until the queue is empty (true) or the time budget is spent (false).
-func (r *Runner) Work(st *State) bool {
-	var deadline time.Time
-	if r.Cfg.Budget > 0 {
-		start := r.Start
-		if start.IsZero() {
-			start = r.now()
-		}
-		deadline = start.Add(r.Cfg.Budget)
-	}
+// Work builds every queued ROM.
+func (r *Runner) Work(st *State) {
 	defer r.collectStats(st)
-	for st.Next < len(st.Jobs) {
-		r.buildOne(st, st.Jobs[st.Next], st.Next+1, len(st.Jobs))
-		st.Next++
-		if !deadline.IsZero() && st.Next < len(st.Jobs) && !r.now().Before(deadline) {
-			return false
-		}
+	for i, j := range st.Jobs {
+		r.buildOne(st, j, i+1, len(st.Jobs))
 	}
-	return true
 }
 
 func (r *Runner) collectStats(st *State) {
@@ -167,34 +137,30 @@ func (r *Runner) collectStats(st *State) {
 }
 
 func (r *Runner) buildOne(st *State, j scan.Job, n, of int) {
-	label := fmt.Sprintf("[%d/%d] %s", n, of, display(j.MRA))
+	label := fmt.Sprintf("[%d/%d] %s", n, of, display(j.MRAPath))
 	fail := func(format string, args ...any) {
 		msg := fmt.Sprintf(format, args...)
 		r.log("%s: %s", label, msg)
-		st.Failed = append(st.Failed, display(j.MRA)+": "+msg)
+		st.Failed = append(st.Failed, display(j.MRAPath)+": "+msg)
 	}
-	data, err := wfs.ReadFile(j.MRA)
-	if err != nil {
-		fail("could not read the MRA: %v", err)
-		return
-	}
-	m, err := mra.Parse(data)
+	data, m, err := readMRA(j.MRAPath)
 	if err != nil {
 		fail("%v", err)
 		return
 	}
 	r.log("%s: fetching %d file(s)...", label, len(m.Needs()))
-	res, err := r.Builder.Build(data, r.archive())
+	res, err := r.Builder.Build(m, r.archive())
+	var mismatch *build.MD5MismatchError
+	if errors.As(err, &mismatch) {
+		fail("%v; not written", err)
+		return
+	}
 	if err != nil {
 		fail("%v", err)
 		return
 	}
 	rom := res.ROM
-	if accepted := m.AcceptedMD5s(); len(accepted) > 0 && !slices.Contains(accepted, res.MD5) {
-		fail("built ROM md5 %s doesn't match the MRA (%s); not written", res.MD5, strings.Join(accepted, " or "))
-		return
-	}
-	dest := r.target(j, m)
+	dest := scan.Target(j.CommonDir, j.MRAPath, m)
 	if err := wfs.ReplaceFile(dest, rom); err != nil {
 		fail("could not write %s: %v", display(dest), err)
 		return
@@ -212,17 +178,13 @@ func (r *Runner) buildOne(st *State, j scan.Job, n, of int) {
 	r.log("%s: built %s (%d bytes, %s)", label, path.Base(dest), len(rom), check)
 }
 
-// Summary prints the end-of-run report; stopped means the user ended the run early.
-func (r *Runner) Summary(st *State, stopped bool) {
+// Summary prints the end-of-run report.
+func (r *Runner) Summary(st *State) {
 	if st.Total == 0 {
 		return
 	}
 	r.log("")
-	head := "Done"
-	if stopped {
-		head = "Stopped"
-	}
-	r.log("%s: %d built, %d already up to date, %d failed.", head, st.Built, st.UpToDate, len(st.Failed))
+	r.log("Done: %d built, %d already up to date, %d failed.", st.Built, st.UpToDate, len(st.Failed))
 	if len(st.Failed) > 0 {
 		r.log("Failed:")
 		for _, f := range st.Failed {
@@ -241,8 +203,16 @@ func (r *Runner) Summary(st *State, stopped bool) {
 	}
 }
 
-func (r *Runner) target(j scan.Job, m *mra.MRA) string {
-	return scan.Target(j.CommonDir, j.MRA, m)
+func readMRA(file string) ([]byte, *mra.MRA, error) {
+	data, err := wfs.ReadFile(file)
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not read the MRA: %w", err)
+	}
+	m, err := mra.Parse(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	return data, m, nil
 }
 
 func display(p string) string {

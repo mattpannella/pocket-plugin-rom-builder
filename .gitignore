@@ -22,6 +22,7 @@ go.work.sum
 # Local Claude Code / editor / OS files
 .claude/settings.local.json
 .claude/.cc-writes/
+.claude/skills/
 .idea/
 .vscode/
 *.swp

@@ -11,8 +11,7 @@ import (
 func mount(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	Mount("pocket", dir)
-	t.Cleanup(func() { Unmount("pocket") })
+	t.Cleanup(Mount("pocket", dir))
 	return dir
 }
 

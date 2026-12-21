@@ -1,12 +1,14 @@
 // Package build is the seam between the plugin and whatever assembles ROMs.
 // To use another assembler, wrap it in a type implementing Builder and set it
-// as the Runner's Builder in main.go. It must return the md5 taken before
-// patches, treat a missing part as an error, and fall back to a part's
-// embedded data only when the Source's error wraps ErrNotFound.
+// as the Runner's Builder in main.go. It must check the md5 taken before
+// patches against the MRA's, treat a missing part as an error, and fall back
+// to a part's embedded data only when the Source's error wraps ErrNotFound.
 package build
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
 )
@@ -50,11 +52,18 @@ type Result struct {
 }
 
 type Builder interface {
-	// Build assembles the ROM. When the MRA has several <rom index="0">
-	// recipes, it tries them in order of how well their type suits the
-	// source's archives (see SetKinds; document order otherwise) and returns
-	// the first whose md5 matches, or the first buildable one if none do.
-	// A part that can't be found is an error, and so is a ROM larger than
-	// any arcade ROM could be.
-	Build(mraXML []byte, src Source) (Result, error)
+	// Build tries the MRA's recipes in order of how well their type suits
+	// the source's archives (see SetKinds) and returns the first whose md5
+	// the MRA accepts. If recipes build but none matches, the error is an
+	// *MD5MismatchError.
+	Build(m *mra.MRA, src Source) (Result, error)
+}
+
+type MD5MismatchError struct {
+	Result Result // the first recipe that built
+	Want   []string
+}
+
+func (e *MD5MismatchError) Error() string {
+	return fmt.Sprintf("built ROM md5 %s doesn't match the MRA (%s)", e.Result.MD5, strings.Join(e.Want, " or "))
 }

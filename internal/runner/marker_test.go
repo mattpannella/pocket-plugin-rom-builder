@@ -9,8 +9,7 @@ import (
 )
 
 func TestRunMarker(t *testing.T) {
-	wfs.Mount("pocket", t.TempDir())
-	defer wfs.Unmount("pocket")
+	t.Cleanup(wfs.Mount("pocket", t.TempDir()))
 	m := RunMarker("pocket/Plugins/x/running")
 
 	if m.Begin() {

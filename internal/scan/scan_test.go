@@ -4,6 +4,7 @@ package scan
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -24,8 +25,7 @@ func card(t *testing.T, files map[string]string) {
 			t.Fatal(err)
 		}
 	}
-	wfs.Mount("pocket", dir)
-	t.Cleanup(func() { wfs.Unmount("pocket") })
+	t.Cleanup(wfs.Mount("pocket", dir))
 }
 
 func mountDir(t *testing.T) string {
@@ -117,41 +117,6 @@ func TestROMName(t *testing.T) {
 	}
 }
 
-func TestNeedsBuild(t *testing.T) {
-	card(t, map[string]string{"Assets/a/common/x.rom": "rom"})
-	target := "pocket/Assets/a/common/x.rom"
-	mraV1, mraV2 := []byte("<mra v1/>"), []byte("<mra v2/>")
-	empty := LoadRecord("")
-
-	if NeedsBuild(target, mraV1, empty) {
-		t.Error("a ROM the plugin didn't build is left alone")
-	}
-	if !NeedsBuild("pocket/Assets/a/common/missing.rom", mraV1, empty) {
-		t.Error("a missing ROM must be built")
-	}
-
-	rec := LoadRecord("pocket/Plugins/rom-builder/built.json")
-	rec.Set(target, mraV1, []byte("rom"))
-	if err := rec.Save(); err != nil {
-		t.Fatal(err)
-	}
-	rec = LoadRecord("pocket/Plugins/rom-builder/built.json")
-	if NeedsBuild(target, mraV1, rec) {
-		t.Error("the plugin's own build of this MRA is up to date")
-	}
-	if !NeedsBuild(target, mraV2, rec) {
-		t.Error("the plugin's own build of a changed MRA must be rebuilt")
-	}
-	rec.Set(target, mraV1, []byte("other"))
-	if NeedsBuild(target, mraV2, rec) {
-		t.Error("a ROM replaced since the plugin built it is left alone")
-	}
-	rec.Set("pocket/Assets/a/common/gone.rom", mraV1, []byte("rom"))
-	if !NeedsBuild("pocket/Assets/a/common/gone.rom", mraV1, rec) {
-		t.Error("a deleted ROM the plugin built must be rebuilt")
-	}
-}
-
 func TestTargetFromInstanceJSON(t *testing.T) {
 	inst := func(dataPath, file string) string {
 		return `{"instance":{"data_path":"` + dataPath + `","data_slots":[{"id":0,"filename":"x.bin"},{"id":1,"filename":"` + file + `"}]}}`
@@ -181,4 +146,38 @@ func TestTargetFromInstanceJSON(t *testing.T) {
 	if err != nil || len(jobs) != 4 || jobs[0].CommonDir != common {
 		t.Fatalf("Find: %+v %v", jobs, err)
 	}
+}
+
+func FuzzRomSlot(f *testing.F) {
+	for _, s := range []string{
+		`{"instance":{"data_path":"","data_slots":[{"filename":"game.rom"}]}}`,
+		`{"instance":{"data_path":"arcade/","data_slots":[{"filename":"sub.rom"}]}}`,
+		`{"instance":{"data_path":"../../","data_slots":[{"filename":"evil.rom"}]}}`,
+		`{"instance":{"data_path":"a\\..\\..","data_slots":[{"filename":"x.ROM"}]}}`,
+		`{"instance":{"data_path":"/abs","data_slots":[{"filename":"x.rom"}]}}`,
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		name, ok := romSlot(data)
+		if !ok {
+			return
+		}
+		if name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") ||
+			strings.Contains(name, "\\") || path.Clean(name) != name {
+			t.Fatalf("romSlot gave %q, which can leave common", name)
+		}
+	})
+}
+
+func FuzzROMName(f *testing.F) {
+	for _, s := range []string{"dkong", "airduelm72", "a/b", `..\..\x`, "", "........"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, set string) {
+		name := ROMName(&mra.MRA{SetName: set}, "x.mra")
+		if strings.ContainsAny(name, `/\`) || !strings.HasSuffix(name, ".rom") {
+			t.Fatalf("ROMName(%q) = %q", set, name)
+		}
+	})
 }

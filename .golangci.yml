@@ -4,11 +4,14 @@ linters:
   enable:
     - copyloopvar
     - errorlint
+    - forcetypeassert
     - gocritic
     - intrange
     - misspell
+    - nilnil
     - nolintlint
     - perfsprint
+    - thelper
     - unconvert
     - unparam
   settings:

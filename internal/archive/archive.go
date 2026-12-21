@@ -1,10 +1,9 @@
 // Package archive fetches the files an MRA needs from MAME sets on archive.org.
 // For each part it tries, in order:
-//  1. the local cache (members by CRC, or a whole zip downloaded earlier);
-//  2. a member fetch: archive.org serves one file from inside a zip at
-//     /download/<item>/<path to zip>/<member>, so most parts cost a few KB;
-//  3. the whole zip, downloaded in Range chunks and searched by CRC (for files
-//     renamed between MAME versions), then by name.
+//  1. the local cache;
+//  2. archive.org's one-file download, /download/<item>/<path to zip>/<file>;
+//  3. the zip's file list, read with Range requests and searched by CRC (for
+//     files renamed between MAME versions), then only that file's bytes.
 //
 // Zip paths come from the item's metadata (/metadata/<item>), since sets are
 // often nested in folders inside the item.
@@ -13,11 +12,11 @@ package archive
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"net/url"
 	"path"
 	"slices"
@@ -32,25 +31,13 @@ import (
 
 const DefaultBase = "https://archive.org"
 
-// DefaultItem is a non-merged MAME set: every zip holds all of its game's
-// files, so the zip an MRA names has each part under its plain name.
+// non-merged MAME set
 const DefaultItem = "mame-0.260-roms-non-merged"
 
-// DefaultItems are the archives tried in order. The fallback is a merged set
-// close to MAME 0.220, the version most MiSTer MRAs were written for: it has
-// files that later versions renamed or dropped, and the merged layout some
-// MRAs assume (clone files inside the parent's zip).
+// a merged mame set
 var DefaultItems = []string{DefaultItem, "MAME_0.224_ROMs_merged"}
 
 var ErrNotFound = build.ErrNotFound
-
-// defaultChunk is the Range size for whole-zip downloads: hosts buffer each
-// response in memory (Extism caps one at 50 MiB), so big files come in pieces.
-const defaultChunk = 8 << 20
-
-// maxZip is the largest zip downloaded whole. Sets for FPGA-sized games are
-// far smaller; this keeps a wrong size in the metadata from exhausting memory.
-const maxZip = 1 << 30
 
 type Response struct {
 	Status int
@@ -70,25 +57,23 @@ type Stats struct {
 	Requests  int
 	Bytes     int64
 	CacheHits int
-	WholeZips int
 }
 
 func (s *Stats) Add(o Stats) {
 	s.Requests += o.Requests
 	s.Bytes += o.Bytes
 	s.CacheHits += o.CacheHits
-	s.WholeZips += o.WholeZips
 }
 
-// Client fetches from one archive.org item.
 type Client struct {
-	Base  string
-	Item  string
-	Cache string // "" keeps everything in memory
-	HTTP  HTTP
-	Log   func(string)
-	Chunk int64
-	Sleep func(time.Duration)
+	Base        string
+	Item        string
+	Cache       string // "" keeps everything in memory
+	HTTP        HTTP
+	Log         func(string)
+	Chunk       int64
+	DirectLimit int64 // 0 = defaultDirectLimit
+	Sleep       func(time.Duration)
 
 	Stats Stats
 
@@ -96,11 +81,6 @@ type Client struct {
 	indexErr error            // kept so a missing item is only asked about once
 	mem      map[string][]byte
 	open     *openZip // the zip read last, kept to serve its other parts
-}
-
-type openZip struct {
-	name string
-	zr   *zip.Reader
 }
 
 func (c *Client) base() string {
@@ -138,8 +118,7 @@ func (c *Client) get(u string, headers map[string]string) (Response, error) {
 		if err == nil {
 			c.Stats.Bytes += int64(len(r.Body))
 		}
-		// a failed request is retried like a busy server, where the HTTP client
-		// reports it; in the plugin the runtime ends the call instead
+
 		serverBusy := (r.Status == 429 || r.Status == 502 || r.Status == 503 || r.Status == 504) && !memberMissing(r)
 		busy := err != nil || serverBusy
 		if !busy || attempt >= len(retryDelays) {
@@ -199,8 +178,6 @@ func memberKey(zipName string, p mra.Part) string {
 	}
 	return "members/" + safe(strings.ToLower(zipName)) + "/name-" + safe(p.Name)
 }
-
-func zipKey(zipName string) string { return "zips/" + safe(strings.ToLower(zipName)) }
 
 // LoadIndex treats an item that doesn't exist or holds no zips as having none
 // of the files (ErrNotFound), so a Chain moves on to the next archive.
@@ -263,7 +240,7 @@ func parseMetadata(body []byte) (map[string]entry, error) {
 	idx := map[string]entry{}
 	// prefer the shallowest path when a zip name appears more than once
 	slices.SortStableFunc(meta.Files, func(a, b metaFile) int {
-		return strings.Count(a.Name, "/") - strings.Count(b.Name, "/")
+		return cmp.Compare(strings.Count(a.Name, "/"), strings.Count(b.Name, "/"))
 	})
 	for _, f := range meta.Files {
 		if !strings.EqualFold(path.Ext(f.Name), ".zip") {
@@ -335,26 +312,19 @@ func (c *Client) fetch(p mra.Part) ([]byte, error) {
 			return b, nil
 		}
 	}
-	for _, z := range known {
-		if b, ok := c.fromCachedZip(z, p, true); ok {
-			c.Stats.CacheHits++
-			c.cacheWrite(memberKey(z, p), b)
-			return b, nil
-		}
-	}
 
 	var byName []byte
 	for _, z := range known {
-		if p.Name == "" {
-			break
+		if p.Name == "" || !c.direct(z) {
+			continue
 		}
 		c.log("    downloading %s (%s)", p.Name, z)
 		b, err := c.fetchMember(z, p.Name)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
 		if err != nil {
 			return nil, err
-		}
-		if b == nil {
-			continue
 		}
 		if matches(b, p) {
 			c.cacheWrite(memberKey(z, p), b)
@@ -365,17 +335,37 @@ func (c *Client) fetch(p mra.Part) ([]byte, error) {
 		}
 	}
 
-	// whole zips, for files renamed between MAME versions
-	if p.HasCRC {
-		for _, z := range known {
-			if err := c.downloadZip(z); err != nil {
-				return nil, err
-			}
-			if b, ok := c.fromCachedZip(z, p, false); ok {
-				c.cacheWrite(memberKey(z, p), b)
-				return b, nil
-			}
+	for _, z := range known {
+		direct := c.direct(z)
+		if direct && !p.HasCRC {
+			continue
 		}
+		zr, rr, err := c.remoteZip(z)
+		if errors.Is(err, errSizeUnknown) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		var f *zip.File
+		if p.HasCRC {
+			f = findCRC(zr, p.CRC)
+		}
+		if f == nil && !direct && byName == nil && p.Name != "" {
+			f = findName(zr, p.Name)
+		}
+		if f == nil {
+			continue
+		}
+		b, err := c.readFile(rr, f)
+		if err != nil {
+			return nil, err
+		}
+		if matches(b, p) {
+			c.cacheWrite(memberKey(z, p), b)
+			return b, nil
+		}
+		byName = b
 	}
 
 	// last resort: a file with the right name but another CRC
@@ -384,12 +374,18 @@ func (c *Client) fetch(p mra.Part) ([]byte, error) {
 			p.Name, crc32.ChecksumIEEE(byName), p.CRC)
 		return byName, nil
 	}
-	for _, z := range known {
-		if b, ok := c.fromCachedZip(z, mra.Part{Name: p.Name}, true); ok {
-			return b, nil
-		}
-	}
 	return nil, fmt.Errorf("%s: %w in %s", p, ErrNotFound, c.item())
+}
+
+// direct reports whether a zip's files can come from archive.org's one-file
+// download. A zip of unknown size can't be read with Range requests, so it
+// is tried this way too.
+func (c *Client) direct(zipName string) bool {
+	limit := c.DirectLimit
+	if limit <= 0 {
+		limit = defaultDirectLimit
+	}
+	return c.index[strings.ToLower(zipName)].Size <= limit
 }
 
 func matches(b []byte, p mra.Part) bool {
@@ -403,7 +399,6 @@ func memberMissing(r Response) bool {
 	return r.Status == 503 && bytes.Contains(r.Body, []byte("exit status: 11"))
 }
 
-// fetchMember returns nil, nil when the file isn't in the zip.
 func (c *Client) fetchMember(zipName, member string) ([]byte, error) {
 	e := c.index[strings.ToLower(zipName)]
 	r, err := c.get(c.zipURL(e)+"/"+url.PathEscape(member), nil)
@@ -414,138 +409,10 @@ func (c *Client) fetchMember(zipName, member string) ([]byte, error) {
 	case r.Status == 200:
 		return r.Body, nil
 	case memberMissing(r) || r.Status == 404:
-		return nil, nil
+		return nil, fmt.Errorf("%s is not in %s: %w", member, zipName, ErrNotFound)
 	default:
 		return nil, fmt.Errorf("archive.org returned %d for %s/%s", r.Status, zipName, member)
 	}
-}
-
-func (c *Client) downloadZip(zipName string) error {
-	key := zipKey(zipName)
-	if c.open != nil && c.open.name == key {
-		return nil
-	}
-	if c.Cache != "" && wfs.Exists(c.cachePath(key)) {
-		return nil
-	}
-	e := c.index[strings.ToLower(zipName)]
-	if e.Size > maxZip {
-		return fmt.Errorf("%s is %s, too big to download", zipName, mib(e.Size))
-	}
-	chunk := c.Chunk
-	if chunk <= 0 {
-		chunk = defaultChunk
-	}
-	c.Stats.WholeZips++
-	c.log("    downloading %s (%s)...", zipName, mib(e.Size))
-
-	var buf bytes.Buffer
-	if e.Size > 0 {
-		buf.Grow(int(e.Size))
-	}
-	for off := int64(0); e.Size == 0 || off < e.Size; {
-		var headers map[string]string
-		if e.Size > 0 {
-			end := min(off+chunk, e.Size) - 1
-			headers = map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", off, end)}
-		}
-		r, err := c.get(c.zipURL(e), headers)
-		if err != nil {
-			return fmt.Errorf("could not download %s: %w", zipName, err)
-		}
-		if r.Status == 200 && off == 0 {
-			buf.Write(r.Body) // no Range sent, or the server ignored it: this is all of it
-			break
-		}
-		if r.Status != 206 || len(r.Body) == 0 || e.Size == 0 {
-			return fmt.Errorf("archive.org returned %d for %s", r.Status, zipName)
-		}
-		buf.Write(r.Body)
-		off += int64(len(r.Body))
-		if e.Size > chunk {
-			c.log("    %s: %s of %s", zipName, mib(off), mib(e.Size))
-		}
-	}
-	if e.Size > 0 && int64(buf.Len()) != e.Size {
-		return fmt.Errorf("%s: got %d bytes, expected %d", zipName, buf.Len(), e.Size)
-	}
-	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
-	if err != nil {
-		return fmt.Errorf("%s: downloaded file is not a valid zip: %w", zipName, err)
-	}
-	c.open = &openZip{name: key, zr: zr}
-	if c.Cache != "" {
-		c.cacheWrite(key, buf.Bytes())
-	}
-	return nil
-}
-
-func (c *Client) zipReader(zipName string) (*zip.Reader, bool) {
-	key := zipKey(zipName)
-	if c.open != nil && c.open.name == key {
-		return c.open.zr, true
-	}
-	if c.Cache == "" {
-		return nil, false
-	}
-	data, err := wfs.ReadFile(c.cachePath(key))
-	if err != nil {
-		return nil, false
-	}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, false
-	}
-	c.open = &openZip{name: key, zr: zr}
-	return zr, true
-}
-
-// fromCachedZip also accepts "<anything>/<name>" when matching by name: the
-// merged-set layout.
-func (c *Client) fromCachedZip(zipName string, p mra.Part, byName bool) ([]byte, bool) {
-	zr, ok := c.zipReader(zipName)
-	if !ok {
-		return nil, false
-	}
-	var pick *zip.File
-	for _, f := range zr.File {
-		if p.HasCRC && f.CRC32 == p.CRC {
-			pick = f
-			break
-		}
-	}
-	if pick == nil && byName {
-		for _, f := range zr.File {
-			if strings.EqualFold(f.Name, p.Name) || strings.EqualFold(path.Base(f.Name), p.Name) {
-				pick = f
-				break
-			}
-		}
-	}
-	if pick == nil || pick.UncompressedSize64 > build.MaxROM {
-		return nil, false
-	}
-	rc, err := pick.Open()
-	if err != nil {
-		return nil, false
-	}
-	defer rc.Close()
-	// the limit guards against a header that understates the real size
-	b, err := io.ReadAll(io.LimitReader(rc, build.MaxROM+1))
-	if err != nil || len(b) > build.MaxROM {
-		return nil, false
-	}
-	return b, true
-}
-
-func mib(n int64) string {
-	if n <= 0 {
-		return "size unknown"
-	}
-	if n < 1<<20 {
-		return fmt.Sprintf("%d KiB", (n+1023)/1024)
-	}
-	return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
 }
 
 func CacheDir(root, item string) string {

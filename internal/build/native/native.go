@@ -6,6 +6,7 @@ package native
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
@@ -39,11 +40,11 @@ func (b Builder) warn(format string, args ...any) {
 	}
 }
 
-func (b Builder) Build(mraXML []byte, src build.Source) (build.Result, error) {
-	m, err := mra.Parse(mraXML)
-	if err != nil {
-		return build.Result{}, err
+func (b Builder) Build(m *mra.MRA, src build.Source) (build.Result, error) {
+	if len(m.ROMs) == 0 {
+		return build.Result{}, errors.New(`no <rom index="0"> in MRA`)
 	}
+	accepted := m.AcceptedMD5s()
 	var first *build.Result
 	var firstErr error
 	for n, i := range recipeOrder(m.ROMs, src) {
@@ -69,7 +70,7 @@ func (b Builder) Build(mraXML []byte, src build.Source) (build.Result, error) {
 			continue
 		}
 		res.Recipe = i
-		if rom.MD5 == "" || res.MD5 == rom.MD5 {
+		if len(accepted) == 0 || slices.Contains(accepted, res.MD5) {
 			if n > 0 {
 				b.warn("using alternative recipe #%d (an earlier one failed or its md5 didn't match)", i+1)
 			}
@@ -80,7 +81,7 @@ func (b Builder) Build(mraXML []byte, src build.Source) (build.Result, error) {
 		}
 	}
 	if first != nil {
-		return *first, nil // md5 mismatch: the caller decides what to do
+		return build.Result{}, &build.MD5MismatchError{Result: *first, Want: accepted}
 	}
 	return build.Result{}, firstErr
 }
@@ -196,7 +197,7 @@ func (b Builder) writeGroup(out []byte, h hash.Hash, g mra.Item, src build.Sourc
 		fed[i] = d
 	}
 	order := identity(len(children))
-	slices.SortStableFunc(order, func(x, y int) int { return children[x].MapIndex - children[y].MapIndex })
+	slices.SortStableFunc(order, func(x, y int) int { return cmp.Compare(children[x].MapIndex, children[y].MapIndex) })
 
 	var data [][]byte
 	var patterns [][]int
@@ -288,6 +289,6 @@ func recipeOrder(roms []mra.ROM, src build.Source) []int {
 		}
 		return len(kinds)
 	}
-	slices.SortStableFunc(order, func(x, y int) int { return rank(roms[x]) - rank(roms[y]) })
+	slices.SortStableFunc(order, func(x, y int) int { return cmp.Compare(rank(roms[x]), rank(roms[y])) })
 	return order
 }
