@@ -16,6 +16,7 @@ import (
 
 const (
 	card         = "pocket"
+	mameDir      = "mame"
 	settingsFile = "pocket/Plugins/rom-builder/config.json"
 	recordFile   = "pocket/Plugins/rom-builder/built.json"
 	markerFile   = "pocket/Plugins/rom-builder/running"
@@ -81,6 +82,10 @@ func newRunner() *runner.Runner {
 		cfg.CacheRoot = "host/cache"
 	} else {
 		println("(No plugin folder on the computer was provided, so downloads won't be cached between runs.)")
+	}
+	if wfs.Mounted(mameDir) {
+		cfg.MAMEDir = mameDir
+		println("Using your MAME folder; anything it doesn't have is downloaded from archive.org.")
 	}
 	if v, ok := pdk.GetConfig("archive_base"); ok && v != "" {
 		cfg.Base = v

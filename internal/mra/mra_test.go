@@ -274,3 +274,16 @@ func FuzzParse(f *testing.F) {
 		}
 	})
 }
+
+func TestAsmMD5(t *testing.T) {
+	m, err := Parse([]byte(`<misterromdescription>
+		<rom index="0" zip="a.zip" md5="None" asm_md5="9A13 "><part name="a"/></rom>
+		<rom index="0" zip="a.zip" asm_md5="NONE"><part name="a"/></rom>
+	</misterromdescription>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ROMs[0].AsmMD5 != "9a13" || m.ROMs[1].AsmMD5 != "" || len(m.AcceptedMD5s()) != 0 {
+		t.Errorf("asm_md5 %q %q, accepted %v", m.ROMs[0].AsmMD5, m.ROMs[1].AsmMD5, m.AcceptedMD5s())
+	}
+}

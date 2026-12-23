@@ -69,8 +69,10 @@ type ROM struct {
 	Zips []string
 	// Types are the kinds of MAME set the recipe is written for, from the
 	// optional type attribute: "merged", "nonmerged", "split". Empty = any.
-	Types   []string
-	MD5     string // lower-case hex, "" when absent or "none"
+	Types []string
+	MD5   string // lower-case hex, "" when absent or "none"
+	// AsmMD5 is JotEgo's asm_md5: the md5 of the assembled ROM before patches.
+	AsmMD5  string
 	Items   []Item
 	Patches []Patch
 }
@@ -164,11 +166,8 @@ func readROM(n *node) (ROM, error) {
 			}
 		}
 	}
-	if md5, ok := n.attr("md5"); ok {
-		if md5 = strings.ToLower(strings.TrimSpace(md5)); md5 != "none" {
-			rom.MD5 = md5
-		}
-	}
+	rom.MD5 = md5Attr(n, "md5")
+	rom.AsmMD5 = md5Attr(n, "asm_md5")
 	for i := range n.Children {
 		c := &n.Children[i]
 		switch c.XMLName.Local {
@@ -188,6 +187,14 @@ func readROM(n *node) (ROM, error) {
 		}
 	}
 	return rom, nil
+}
+
+func md5Attr(n *node, name string) string {
+	v, _ := n.attr(name)
+	if v = strings.ToLower(strings.TrimSpace(v)); v == "none" {
+		return ""
+	}
+	return v
 }
 
 func readItem(n *node, index int, zips []string, inGroup bool) (Item, error) {

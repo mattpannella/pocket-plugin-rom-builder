@@ -1,7 +1,7 @@
 // Package build is the seam between the plugin and whatever assembles ROMs.
 // To use another assembler, wrap it in a type implementing Builder and set it
-// as the Runner's Builder in main.go. It must check the md5 taken before
-// patches against the MRA's, treat a missing part as an error, and fall back
+// as the Runner's Builder in main.go. It must check the MRA's md5 and asm_md5,
+// treat a missing part as an error, and fall back
 // to a part's embedded data only when the Source's error wraps ErrNotFound.
 package build
 
@@ -47,6 +47,9 @@ type Result struct {
 	// the data before patches are applied, so for a patched ROM it differs
 	// from the md5 of ROM.
 	MD5 string
+	// AsmMD5 is the md5 of the assembled ROM before patches, which JotEgo's
+	// MRAs give as asm_md5.
+	AsmMD5 string
 	// Recipe is which <rom index="0"> was used (0 = the first in the file).
 	Recipe int
 }
@@ -54,16 +57,18 @@ type Result struct {
 type Builder interface {
 	// Build tries the MRA's recipes in order of how well their type suits
 	// the source's archives (see SetKinds) and returns the first whose md5
-	// the MRA accepts. If recipes build but none matches, the error is an
-	// *MD5MismatchError.
+	// and asm_md5 match the MRA's. If recipes build but none matches, the
+	// error is an *MD5MismatchError.
 	Build(m *mra.MRA, src Source) (Result, error)
 }
 
 type MD5MismatchError struct {
 	Result Result // the first recipe that built
+	Attr   string // "md5" or "asm_md5"
+	Got    string
 	Want   []string
 }
 
 func (e *MD5MismatchError) Error() string {
-	return fmt.Sprintf("built ROM md5 %s doesn't match the MRA (%s)", e.Result.MD5, strings.Join(e.Want, " or "))
+	return fmt.Sprintf("built ROM %s %s doesn't match the MRA (%s)", e.Attr, e.Got, strings.Join(e.Want, " or "))
 }

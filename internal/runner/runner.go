@@ -10,6 +10,7 @@ import (
 
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/archive"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/build"
+	"github.com/mattpannella/pocket-plugin-rom-builder/internal/local"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/mra"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/record"
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/scan"
@@ -22,6 +23,7 @@ type Config struct {
 	Items     []string // nil = archive.DefaultItems
 	Base      string   // "" = archive.DefaultBase
 	Record    string   // "" = don't keep a record of built ROMs
+	MAMEDir   string   // the user's own MAME set, tried before archive.org; "" = none
 }
 
 type State struct {
@@ -32,6 +34,7 @@ type State struct {
 	Failed   []string
 	Skipped  []string
 	Net      archive.Stats
+	Local    int // files read from the user's MAME folder
 }
 
 type Runner struct {
@@ -41,6 +44,7 @@ type Runner struct {
 	Log     func(string)
 
 	chain  archive.Chain
+	local  *local.Dir
 	record *record.Record
 }
 
@@ -75,6 +79,42 @@ func (r *Runner) archive() archive.Chain {
 		}
 	}
 	return r.chain
+}
+
+// source tries the user's MAME folder, if any, before archive.org.
+func (r *Runner) source() build.Source {
+	if r.Cfg.MAMEDir != "" && r.local == nil {
+		r.local = &local.Dir{Root: r.Cfg.MAMEDir, Log: r.Log}
+	}
+	if r.local == nil {
+		return r.archive()
+	}
+	return layered{r.local, r.archive()}
+}
+
+type layered struct {
+	local *local.Dir
+	chain archive.Chain
+}
+
+func (l layered) Fetch(p mra.Part) ([]byte, error) {
+	b, err := l.local.Fetch(p)
+	if !errors.Is(err, build.ErrNotFound) {
+		return b, err
+	}
+	return l.chain.Fetch(p)
+}
+
+// Kinds leaves out the MAME folder: its kind is unknown, and it is tried
+// first whatever the recipe.
+func (l layered) Kinds() []string { return l.chain.Kinds() }
+
+func (l layered) ForTypes(types []string) build.Source {
+	ch, ok := l.chain.ForTypes(types).(archive.Chain)
+	if !ok {
+		return l
+	}
+	return layered{l.local, ch}
 }
 
 // Scan finds the MRAs and keeps those whose ROM is missing or wrong.
@@ -127,6 +167,7 @@ func (r *Runner) Scan() (*State, error) {
 // Work builds every queued ROM.
 func (r *Runner) Work(st *State) {
 	defer r.collectStats(st)
+	defer r.closeLocal()
 	for i, j := range st.Jobs {
 		r.buildOne(st, j, i+1, len(st.Jobs))
 	}
@@ -134,6 +175,16 @@ func (r *Runner) Work(st *State) {
 
 func (r *Runner) collectStats(st *State) {
 	st.Net.Add(r.chain.TakeStats())
+	if r.local != nil {
+		st.Local += r.local.Hits
+		r.local.Hits = 0
+	}
+}
+
+func (r *Runner) closeLocal() {
+	if r.local != nil {
+		r.local.Close()
+	}
 }
 
 func (r *Runner) buildOne(st *State, j scan.Job, n, of int) {
@@ -149,7 +200,7 @@ func (r *Runner) buildOne(st *State, j scan.Job, n, of int) {
 		return
 	}
 	r.log("%s: fetching %d file(s)...", label, len(m.Needs()))
-	res, err := r.Builder.Build(m, r.archive())
+	res, err := r.Builder.Build(m, r.source())
 	var mismatch *build.MD5MismatchError
 	if errors.As(err, &mismatch) {
 		fail("%v; not written", err)
@@ -171,9 +222,12 @@ func (r *Runner) buildOne(st *State, j scan.Job, n, of int) {
 		r.log("    (could not update the record of built ROMs: %v)", err)
 	}
 	st.Built++
-	check := "md5 ok"
-	if len(m.AcceptedMD5s()) == 0 {
-		check = "no md5 in MRA"
+	check := "no md5 in MRA"
+	switch {
+	case len(m.AcceptedMD5s()) > 0:
+		check = "md5 ok"
+	case m.ROMs[res.Recipe].AsmMD5 != "":
+		check = "asm_md5 ok"
 	}
 	r.log("%s: built %s (%d bytes, %s)", label, path.Base(dest), len(rom), check)
 }
@@ -196,6 +250,9 @@ func (r *Runner) Summary(st *State) {
 		for _, f := range st.Skipped {
 			r.log("  - %s", f)
 		}
+	}
+	if st.Local > 0 {
+		r.log("%d file(s) came from your MAME folder.", st.Local)
 	}
 	if n := st.Net; n.Requests > 0 || n.CacheHits > 0 {
 		r.log("Downloaded %.1f MiB in %d request(s); %d file(s) came from the cache.",

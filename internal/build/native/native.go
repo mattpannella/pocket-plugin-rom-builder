@@ -45,7 +45,7 @@ func (b Builder) Build(m *mra.MRA, src build.Source) (build.Result, error) {
 		return build.Result{}, errors.New(`no <rom index="0"> in MRA`)
 	}
 	accepted := m.AcceptedMD5s()
-	var first *build.Result
+	var mismatch *build.MD5MismatchError
 	var firstErr error
 	for n, i := range recipeOrder(m.ROMs, src) {
 		rom := m.ROMs[i]
@@ -70,20 +70,31 @@ func (b Builder) Build(m *mra.MRA, src build.Source) (build.Result, error) {
 			continue
 		}
 		res.Recipe = i
-		if len(accepted) == 0 || slices.Contains(accepted, res.MD5) {
+		bad := verify(res, accepted, rom.AsmMD5)
+		if bad == nil {
 			if n > 0 {
 				b.warn("using alternative recipe #%d (an earlier one failed or its md5 didn't match)", i+1)
 			}
 			return res, nil
 		}
-		if first == nil {
-			first = &res
+		if mismatch == nil {
+			mismatch = bad
 		}
 	}
-	if first != nil {
-		return build.Result{}, &build.MD5MismatchError{Result: *first, Want: accepted}
+	if mismatch != nil {
+		return build.Result{}, mismatch
 	}
 	return build.Result{}, firstErr
+}
+
+func verify(res build.Result, accepted []string, asm string) *build.MD5MismatchError {
+	if len(accepted) > 0 && !slices.Contains(accepted, res.MD5) {
+		return &build.MD5MismatchError{Result: res, Attr: "md5", Got: res.MD5, Want: accepted}
+	}
+	if asm != "" && res.AsmMD5 != asm {
+		return &build.MD5MismatchError{Result: res, Attr: "asm_md5", Got: res.AsmMD5, Want: []string{asm}}
+	}
+	return nil
 }
 
 func (b Builder) assemble(rom mra.ROM, src build.Source) (build.Result, error) {
@@ -100,7 +111,8 @@ func (b Builder) assemble(rom mra.ROM, src build.Source) (build.Result, error) {
 			return build.Result{}, err
 		}
 	}
-	res := build.Result{MD5: hex.EncodeToString(h.Sum(nil))}
+	asm := md5.Sum(out)
+	res := build.Result{MD5: hex.EncodeToString(h.Sum(nil)), AsmMD5: hex.EncodeToString(asm[:])}
 	// patches go on top of the assembled data, after the md5 (as MiSTer does);
 	// writing past the end grows the ROM, zero-filling any gap
 	for _, p := range rom.Patches {

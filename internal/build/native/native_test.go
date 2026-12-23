@@ -203,6 +203,26 @@ func TestPatchesAndMD5(t *testing.T) {
 	}
 }
 
+func TestAsmMD5(t *testing.T) {
+	src := files{"g.zip": {"hi": []byte("AB"), "lo": []byte("ab")}}
+	recipe := func(asm string) string {
+		return `<misterromdescription><rom index="0" zip="g.zip" md5="None" asm_md5="` + asm + `">` +
+			`<interleave output="16"><part name="hi" map="10"/><part name="lo" map="01"/></interleave>` +
+			`<patch offset="0">ff</patch></rom></misterromdescription>`
+	}
+	// asm_md5 is taken after interleaving and before patches
+	want := md5hex([]byte("aAbB"))
+	res, err := Builder{}.Build(mustParse(t, recipe(want)), src)
+	if err != nil || res.AsmMD5 != want || string(res.ROM) != "\xffAbB" {
+		t.Fatalf("%q %s %v", res.ROM, res.AsmMD5, err)
+	}
+	_, err = Builder{}.Build(mustParse(t, recipe(strings.Repeat("0", 32))), src)
+	var mismatch *build.MD5MismatchError
+	if !errors.As(err, &mismatch) || mismatch.Attr != "asm_md5" || mismatch.Got != want {
+		t.Fatalf("got %v, want an asm_md5 mismatch", err)
+	}
+}
+
 func TestInterleaveMD5IsMiSTers(t *testing.T) {
 	src := files{"g.zip": {"hi.bin": []byte("ABCD"), "lo.bin": []byte("abcd")}}
 	rom, sum := assemble(t, `<rom index="0" zip="g.zip"><part>2e</part><interleave output="16"><part name="hi.bin" map="10"/><part name="lo.bin" map="01"/></interleave></rom>`, src)

@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -249,5 +250,68 @@ func TestROMsFromElsewhereAreLeftAlone(t *testing.T) {
 	got, _ = os.ReadFile(filepath.Join(e.card, "Assets/galaga/common/galaga.rom"))
 	if st.Built != 0 || string(got) != "replaced" {
 		t.Fatalf("second run: %+v %q", st, got)
+	}
+}
+
+func TestAsmMD5IsChecked(t *testing.T) {
+	e := setup(t)
+	parts := map[string][]byte{"a.bin": []byte("AAAA")}
+	e.http.zips["jt.zip"] = parts
+	doc := mraDoc("jt", "jt.zip", "None", parts, []string{"a.bin"})
+	good := strings.Replace(doc, `md5="None"`, `md5="None" asm_md5="`+record.MD5(parts["a.bin"])+`"`, 1)
+	e.write(t, "Assets/x/common/jt.mra", good)
+	st := run(e.runner())
+	if st.Built != 1 || !strings.Contains(strings.Join(e.logs, "\n"), "asm_md5 ok") {
+		t.Fatalf("%+v\n%s", st, strings.Join(e.logs, "\n"))
+	}
+
+	e.write(t, "Assets/x/common/jt.mra", strings.Replace(doc, `md5="None"`, `md5="None" asm_md5="`+strings.Repeat("0", 32)+`"`, 1))
+	if err := os.Remove(filepath.Join(e.card, "Assets/x/common/jt.rom")); err != nil {
+		t.Fatal(err)
+	}
+	st = run(e.runner())
+	if st.Built != 0 || len(st.Failed) != 1 || !strings.Contains(st.Failed[0], "asm_md5") {
+		t.Fatalf("%+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(e.card, "Assets/x/common/jt.rom")); err == nil {
+		t.Error("a ROM with the wrong asm_md5 was written")
+	}
+}
+
+func TestMAMEFolderIsTriedFirst(t *testing.T) {
+	e := setup(t)
+	mame := t.TempDir()
+	t.Cleanup(wfs.Mount("mame", mame))
+	rom := e.game(t, "x", "game", true)
+	// the folder has only a.bin; b.bin must come from archive.org
+	f, err := os.Create(filepath.Join(mame, "game.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(e.http.zips["game.zip"]["a.bin"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.http.zips["game.zip"]["a.bin"] = []byte("wrong")
+
+	r := e.runner()
+	r.Cfg.MAMEDir = "mame"
+	st := run(r)
+	if st.Built != 1 || st.Local != 1 || st.Net.Requests != 2 {
+		t.Fatalf("%+v\n%s", st, strings.Join(e.logs, "\n"))
+	}
+	got, err := os.ReadFile(filepath.Join(e.card, "Assets/x/common/game.rom"))
+	if err != nil || !bytes.Equal(got, rom) {
+		t.Fatalf("rom %q %v", got, err)
 	}
 }
