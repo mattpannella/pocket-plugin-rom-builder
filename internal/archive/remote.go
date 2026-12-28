@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	// defaultDirectLimit: a one-file download arrives in one piece and Extism
-	// refuses any response over 50 MiB, so files in bigger zips are read with
-	// Range requests.
-	defaultDirectLimit = 40 << 20
+	// defaultWholeLimit: Extism refuses any response over 50 MiB, so bigger
+	// zips are read with Range requests.
+	defaultWholeLimit = 40 << 20
+	// smallZip is downloaded whole from any kind of set.
+	smallZip = 4 << 20
 	// tailSize is read from the end of a zip to get its file list in one
 	// request; MAME zips' lists are far smaller.
 	tailSize = 256 << 10
@@ -33,6 +34,7 @@ type rangeReader struct {
 	name  string
 	url   string
 	size  int64
+	ahead int // what reads fetch at least, beyond readBlock
 	spans []span
 	err   error // the first network error, which the zip reader can't pass on
 }
@@ -47,7 +49,7 @@ func (r *rangeReader) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 	n := int(min(int64(len(p)), r.size-off))
-	b, err := r.bytes(off, n, readBlock)
+	b, err := r.bytes(off, n, max(readBlock, r.ahead))
 	if err != nil {
 		return 0, err
 	}
@@ -59,27 +61,36 @@ func (r *rangeReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // bytes returns n bytes at off, fetching at least least bytes when they
-// aren't held yet.
+// aren't held yet. What a held span already covers isn't fetched again.
 func (r *rangeReader) bytes(off int64, n, least int) ([]byte, error) {
+	end := off + int64(n)
+	from := off
+	var head []byte
 	for _, s := range r.spans {
-		if off >= s.off && off+int64(n) <= s.off+int64(len(s.b)) {
-			return s.b[off-s.off : off-s.off+int64(n)], nil
+		sEnd := s.off + int64(len(s.b))
+		if off >= s.off && end <= sEnd {
+			return s.b[off-s.off : end-s.off], nil
+		}
+		if off >= s.off && off < sEnd && head == nil {
+			head, from = s.b[off-s.off:], sEnd
 		}
 	}
-	want := min(int64(max(n, least)), r.size-off)
-	b, err := r.fetch(off, want)
+	want := min(max(end-from, int64(least)), r.size-from)
+	b, err := r.fetch(from, want)
 	if err != nil {
 		return nil, err
 	}
-	r.spans = append(r.spans, span{off, b})
-	return b[:n], nil
+	r.spans = append(r.spans, span{from, b})
+	if head == nil {
+		return b[:n], nil
+	}
+	out := make([]byte, 0, n)
+	out = append(out, head...)
+	return append(out, b[:end-from]...), nil
 }
 
 func (r *rangeReader) fetch(off, n int64) ([]byte, error) {
-	chunk := r.c.Chunk
-	if chunk <= 0 {
-		chunk = defaultChunk
-	}
+	chunk := r.c.chunk()
 	out := make([]byte, 0, n)
 	for done := int64(0); done < n; {
 		size := min(chunk, n-done)
@@ -118,6 +129,10 @@ func (c *Client) remoteZip(zipName string) (*zip.Reader, *rangeReader, error) {
 		return nil, nil, fmt.Errorf("%s: %w", zipName, errSizeUnknown)
 	}
 	rr := &rangeReader{c: c, name: zipName, url: c.zipURL(e), size: e.Size}
+	if c.nonMerged() {
+		// the game needs most of its zip: downloading all at once is faster than a bunch of small requests
+		rr.ahead = int(c.chunk())
+	}
 	tailKey := "tails/" + safe(key)
 	if b, ok := c.cacheRead(tailKey); ok && int64(len(b)) <= e.Size {
 		rr.spans = append(rr.spans, span{e.Size - int64(len(b)), b})
@@ -167,25 +182,17 @@ func findName(zr *zip.Reader, name string) *zip.File {
 	return nil
 }
 
-// readFile fetches one file's compressed bytes and unpacks them; the zip
-// reader checks the CRC.
+// readFile fetches one file's compressed bytes and unpacks them.
 func (c *Client) readFile(rr *rangeReader, f *zip.File) ([]byte, error) {
 	if f.UncompressedSize64 > build.MaxROM || f.CompressedSize64 > build.MaxROM {
 		return nil, fmt.Errorf("%s in %s is too big for an arcade ROM", f.Name, rr.name)
 	}
-	c.log("    downloading %s (%s)", f.Name, rr.name)
 	off, err := f.DataOffset()
 	if err == nil && f.CompressedSize64 > 0 {
-		_, err = rr.bytes(off, int(f.CompressedSize64), 0)
-	}
-	var b []byte
-	if err == nil {
-		var rc io.ReadCloser
-		if rc, err = f.Open(); err == nil {
-			// the limit guards against a header that understates the real size
-			b, err = io.ReadAll(io.LimitReader(rc, build.MaxROM+1))
-			rc.Close()
+		if !rr.holds(off, int64(f.CompressedSize64)) {
+			c.log("    downloading %s (%s)", f.Name, rr.name)
 		}
+		_, err = rr.bytes(off, int(f.CompressedSize64), rr.ahead)
 	}
 	if rr.err != nil {
 		return nil, rr.err
@@ -193,8 +200,46 @@ func (c *Client) readFile(rr *rangeReader, f *zip.File) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s in %s: %w", f.Name, rr.name, err)
 	}
+	b, err := unpack(f, rr.name)
+	if rr.err != nil {
+		return nil, rr.err
+	}
+	return b, err
+}
+
+func (r *rangeReader) holds(off, n int64) bool {
+	for _, s := range r.spans {
+		if off >= s.off && off+n <= s.off+int64(len(s.b)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) chunk() int64 {
+	if c.Chunk > 0 {
+		return c.Chunk
+	}
+	return defaultChunk
+}
+
+// unpack reads a file from a zip; the zip reader checks the CRC.
+func unpack(f *zip.File, zipName string) ([]byte, error) {
+	if f.UncompressedSize64 > build.MaxROM || f.CompressedSize64 > build.MaxROM {
+		return nil, fmt.Errorf("%s in %s is too big for an arcade ROM", f.Name, zipName)
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return nil, fmt.Errorf("%s in %s: %w", f.Name, zipName, err)
+	}
+	defer rc.Close()
+	// the limit guards against a header that understates the real size
+	b, err := io.ReadAll(io.LimitReader(rc, build.MaxROM+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s in %s: %w", f.Name, zipName, err)
+	}
 	if len(b) > build.MaxROM {
-		return nil, fmt.Errorf("%s in %s is too big for an arcade ROM", f.Name, rr.name)
+		return nil, fmt.Errorf("%s in %s is too big for an arcade ROM", f.Name, zipName)
 	}
 	return b, nil
 }

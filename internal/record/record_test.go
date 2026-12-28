@@ -3,6 +3,7 @@
 package record
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,4 +90,47 @@ func TestNeedsBuild(t *testing.T) {
 	if !rec.NeedsBuild("pocket/Assets/a/common/gone.rom", mraV1) {
 		t.Error("a deleted ROM the plugin built must be rebuilt")
 	}
+}
+
+// BenchmarkNeedsBuildUpToDate is the check every run makes for every built
+// game whose MRA hasn't changed.
+func BenchmarkNeedsBuildUpToDate(b *testing.B) {
+	dir := b.TempDir()
+	b.Cleanup(wfs.Mount("pocket", dir))
+	rom := make([]byte, 32<<20)
+	if err := os.WriteFile(filepath.Join(dir, "g.rom"), rom, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	mra := []byte("<misterromdescription/>")
+	r := &Record{Built: map[string]Entry{}}
+	r.Set("pocket/g.rom", mra, rom)
+	for b.Loop() {
+		if r.NeedsBuild("pocket/g.rom", mra) {
+			b.Fatal("an up-to-date ROM needs building")
+		}
+	}
+}
+
+// BenchmarkSave is the save after each game, with a full jotego set built.
+func BenchmarkSave(b *testing.B) {
+	dir := b.TempDir()
+	b.Cleanup(wfs.Mount("pocket", dir))
+	r := &Record{path: recordFile, Built: map[string]Entry{}}
+	for i := range 1400 {
+		r.Set(fmt.Sprintf("pocket/Assets/jtcps2/common/game%04d.rom", i), []byte{byte(i)}, []byte{byte(i >> 8)})
+	}
+	n := 0
+	for b.Loop() {
+		// a real save always holds a newly built game
+		n++
+		r.Set("pocket/Assets/jtcps2/common/game0000.rom", []byte{byte(n)}, []byte{byte(n >> 8)})
+		if err := r.Save(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	st, err := os.Stat(filepath.Join(dir, filepath.FromSlash(strings.TrimPrefix(recordFile, "pocket/"))))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportMetric(float64(st.Size()), "file-bytes")
 }

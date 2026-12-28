@@ -49,12 +49,12 @@ func (r *Record) Save() error {
 	if r.path == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(r, "", "  ")
+	// saved after every game without reading the old copy back to cut down on sd card io
+	data, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	_, err = wfs.WriteFileAtomic(r.path, append(data, '\n'))
-	return err
+	return wfs.ReplaceFile(r.path, append(data, '\n'))
 }
 
 // NeedsBuild only ever replaces the plugin's own builds. A file someone else
@@ -62,14 +62,16 @@ func (r *Record) Save() error {
 // other's copy on every run.
 func (r *Record) NeedsBuild(target string, mraData []byte) bool {
 	e, built := r.Built[target]
-	if !built {
+	if !built || MD5(mraData) == e.MRAMD5 {
+		// reading the ROM only matters when its MRA changed: checking every
+		// ROM on every run read gigabytes from the SD card
 		return !wfs.Exists(target)
 	}
 	data, err := wfs.ReadFile(target)
 	if err != nil {
 		return true
 	}
-	return MD5(data) == e.ROMMD5 && MD5(mraData) != e.MRAMD5
+	return MD5(data) == e.ROMMD5
 }
 
 func MD5(data []byte) string {

@@ -1,11 +1,11 @@
 {
   "runtime_version": 2,
   "name": "Arcade ROM Builder",
-  "description": "Builds arcade ROMs from MRAs shipped with arcade cores. Local MAME set not required",
+  "description": "Builds arcade ROMs from MRAs shipped with arcade cores. Local MAME set not required, but will be used if provided. Otherwise an online source will be used. No cops allowed.",
   "allowed_hosts": ["archive.org", "*.archive.org"],
   "paths": {
     "mame": {
-      "description": "Your MAME ROM folder (optional; anything missing is downloaded from archive.org)",
+      "description": "Your MAME ROM folder (anything missing is downloaded from for you)",
       "required": false,
       "access": "read"
     }

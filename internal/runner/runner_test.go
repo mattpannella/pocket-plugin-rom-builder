@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -20,10 +21,28 @@ import (
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/wfs"
 )
 
-// fakeHTTP serves zips at the item root (metadata + member fetch only).
+// fakeHTTP serves zips at the item root: metadata and whole zips.
 type fakeHTTP struct {
 	zips     map[string]map[string][]byte
 	requests int
+}
+
+func zipOf(files map[string][]byte) []byte {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, data := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			panic(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			panic(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
 }
 
 func (f *fakeHTTP) Get(u string, _ map[string]string) (archive.Response, error) {
@@ -31,16 +50,15 @@ func (f *fakeHTTP) Get(u string, _ map[string]string) (archive.Response, error) 
 	pu, _ := url.Parse(u)
 	if pu.Path == "/metadata/"+archive.DefaultItem {
 		var files []map[string]string
-		for z := range f.zips {
-			files = append(files, map[string]string{"name": z, "size": "1"})
+		for z, members := range f.zips {
+			files = append(files, map[string]string{"name": z, "size": strconv.Itoa(len(zipOf(members)))})
 		}
 		b, _ := json.Marshal(map[string]any{"files": files})
 		return archive.Response{Status: 200, Body: b}, nil
 	}
-	rest := strings.TrimPrefix(pu.Path, "/download/"+archive.DefaultItem+"/")
-	z, member, _ := strings.Cut(rest, "/")
-	if data, ok := f.zips[z][member]; ok {
-		return archive.Response{Status: 200, Body: data}, nil
+	z := strings.TrimPrefix(pu.Path, "/download/"+archive.DefaultItem+"/")
+	if members, ok := f.zips[z]; ok {
+		return archive.Response{Status: 200, Body: zipOf(members)}, nil
 	}
 	return archive.Response{Status: 404}, nil
 }

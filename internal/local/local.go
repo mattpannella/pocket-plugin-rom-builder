@@ -21,6 +21,9 @@ import (
 // a folder picked by mistake, such as a home folder, from being walked whole.
 const maxDepth = 3
 
+// maxOpen zips stay open at a time
+const maxOpen = 4
+
 type Dir struct {
 	Root string // a wfs path, such as "mame"
 	Log  func(string)
@@ -28,7 +31,7 @@ type Dir struct {
 	Hits int
 
 	zips map[string]string // lower-case zip name → path
-	open *openZip
+	open []*openZip        // most recently used first
 }
 
 type openZip struct {
@@ -113,12 +116,14 @@ func (d *Dir) Fetch(p mra.Part) ([]byte, error) {
 	return nil, fmt.Errorf("%s: %w in your MAME folder", p, build.ErrNotFound)
 }
 
-// reader keeps the last zip open: a game's parts mostly come from one zip.
 func (d *Dir) reader(p string) (*zip.Reader, error) {
-	if d.open != nil && d.open.path == p {
-		return d.open.zr, nil
+	for i, o := range d.open {
+		if o.path == p {
+			copy(d.open[1:i+1], d.open[:i])
+			d.open[0] = o
+			return o.zr, nil
+		}
 	}
-	d.Close()
 	f, err := wfs.Open(p)
 	if err != nil {
 		return nil, err
@@ -133,15 +138,19 @@ func (d *Dir) reader(p string) (*zip.Reader, error) {
 		f.Close()
 		return nil, err
 	}
-	d.open = &openZip{path: p, f: f, zr: zr}
+	if len(d.open) == maxOpen {
+		d.open[maxOpen-1].f.Close()
+		d.open = d.open[:maxOpen-1]
+	}
+	d.open = append([]*openZip{{path: p, f: f, zr: zr}}, d.open...)
 	return zr, nil
 }
 
 func (d *Dir) Close() {
-	if d.open != nil {
-		d.open.f.Close()
-		d.open = nil
+	for _, o := range d.open {
+		o.f.Close()
 	}
+	d.open = nil
 }
 
 func find(zr *zip.Reader, p mra.Part) *zip.File {

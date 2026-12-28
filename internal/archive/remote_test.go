@@ -22,7 +22,7 @@ func TestRenamedFileIsFoundByCRC(t *testing.T) {
 		// MAME renamed old.bin to new.bin; the MRA still says old.bin
 		"game.zip": makeZip(t, map[string][]byte{"other.bin": other, "new.bin": want}),
 	}}
-	c := &Client{HTTP: fa, Cache: CacheDir("host/cache", ""), Sleep: func(time.Duration) { t.Fatal("a missing member must not be retried") }}
+	c := &Client{HTTP: fa, Cache: CacheDir("host/cache", ""), WholeLimit: 10, Sleep: func(time.Duration) { t.Fatal("a missing member must not be retried") }}
 	got, err := c.Fetch(part("game.zip", "old.bin", want))
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("got %q, %v", got, err)
@@ -35,7 +35,7 @@ func TestRenamedFileIsFoundByCRC(t *testing.T) {
 	// the next run reads the zip's file list from the cache: only the file is fetched
 	fa.log = nil
 	var logs []string
-	c2 := &Client{HTTP: fa, Cache: CacheDir("host/cache", ""), Log: func(s string) { logs = append(logs, s) }}
+	c2 := &Client{HTTP: fa, Cache: CacheDir("host/cache", ""), WholeLimit: 10, Log: func(s string) { logs = append(logs, s) }}
 	if got, err := c2.Fetch(part("game.zip", "renamed.bin", other)); err != nil || !bytes.Equal(got, other) {
 		t.Fatalf("renamed.bin: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestBigZipIsReadWithRanges(t *testing.T) {
 	host(t)
 	a, b := []byte("AAAA"), bytes.Repeat([]byte("B"), 300)
 	fa := &fakeArchive{zips: map[string][]byte{"big.zip": makeZip(t, map[string][]byte{"a.bin": a, "dir/b.bin": b})}}
-	c := &Client{HTTP: fa, Chunk: 64, DirectLimit: 10}
+	c := &Client{HTTP: fa, Chunk: 64, WholeLimit: 10}
 	if got, err := c.Fetch(part("big.zip", "a.bin", a)); err != nil || !bytes.Equal(got, a) {
 		t.Fatalf("a.bin: %q %v", got, err)
 	}
@@ -67,9 +67,74 @@ func TestServerIgnoringRange(t *testing.T) {
 	fa := &fakeArchive{noMembers: true, ignoreRange: true, zips: map[string][]byte{
 		"g.zip": makeZip(t, map[string][]byte{"p.bin": want}),
 	}}
-	c := &Client{HTTP: fa, Cache: CacheDir("host/cache", "")}
+	c := &Client{HTTP: fa, Cache: CacheDir("host/cache", ""), WholeLimit: 10}
 	if got, err := c.Fetch(part("g.zip", "p.bin", want)); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func incompressible(n int, seed byte) []byte {
+	b := make([]byte, n)
+	x := uint32(seed) + 1
+	for i := range b {
+		x = x*1664525 + 1013904223
+		b[i] = byte(x >> 24)
+	}
+	return b
+}
+
+func TestBigZipIsReadAhead(t *testing.T) {
+	files := map[string][]byte{}
+	for i := range 4 {
+		files[string(rune('a'+i))+".bin"] = incompressible(300<<10, byte(i))
+	}
+	z := makeZip(t, files)
+	zr, err := zip.NewReader(bytes.NewReader(z), int64(len(z)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string // as stored, which is how MAME zips and MRAs usually list them
+	for _, f := range zr.File {
+		order = append(order, f.Name)
+	}
+	fetch := func(c *Client, names []string) {
+		t.Helper()
+		for _, name := range names {
+			if got, err := c.Fetch(part("big.zip", name, files[name])); err != nil || !bytes.Equal(got, files[name]) {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+	}
+	fa := &fakeArchive{zips: map[string][]byte{"big.zip": z}}
+	fetch(&Client{HTTP: fa, WholeLimit: 10}, order)
+	// the file list, then one request reaching ahead over the rest
+	if n := fa.count("bytes="); n != 2 {
+		t.Errorf("%d range requests for 4 files, want 2: %v", n, fa.log)
+	}
+
+	// out of order, a file before the first one read costs one more
+	fa.log = nil
+	fetch(&Client{HTTP: fa, WholeLimit: 10}, []string{order[2], order[3], order[0], order[1]})
+	if n := fa.count("bytes="); n != 3 {
+		t.Errorf("%d range requests out of order, want 3: %v", n, fa.log)
+	}
+}
+
+func TestSpansAreNotFetchedTwice(t *testing.T) {
+	data := incompressible(1000, 7)
+	fa := &fakeArchive{zips: map[string][]byte{"z.zip": data}}
+	c := &Client{HTTP: fa}
+	c.index = map[string]entry{"z.zip": {Path: folder + "/z.zip", Size: int64(len(data))}}
+	rr := &rangeReader{c: c, name: "z.zip", url: c.zipURL(c.index["z.zip"]), size: int64(len(data))}
+	if _, err := rr.bytes(100, 100, 0); err != nil {
+		t.Fatal(err)
+	}
+	got, err := rr.bytes(150, 200, 0)
+	if err != nil || !bytes.Equal(got, data[150:350]) {
+		t.Fatalf("got %v", err)
+	}
+	if last := fa.log[len(fa.log)-1]; !strings.HasSuffix(last, "bytes=200-349") {
+		t.Errorf("refetched held bytes: %s", last)
 	}
 }
 

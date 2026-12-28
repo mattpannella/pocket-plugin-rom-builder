@@ -141,7 +141,8 @@ func TestMemberFetchAndCache(t *testing.T) {
 	if err != nil || string(got) != "AAAA" {
 		t.Fatalf("got %q, %v", got, err)
 	}
-	if fa.count("/metadata/") != 1 || fa.count("/dkong.zip/a.bin") != 1 || fa.count("clone.zip") != 0 {
+	// a small zip comes whole, in one request
+	if fa.count("/metadata/") != 1 || fa.count("/dkong.zip") != 1 || fa.count("/dkong.zip/") != 0 || fa.count("clone.zip") != 0 {
 		t.Errorf("requests: %v", fa.log)
 	}
 	if !strings.Contains(fa.log[1], "MAME%200.260%20ROMs%20%28non-merged%29") && !strings.Contains(fa.log[1], "MAME%200.260%20ROMs%20(non-merged)") {
@@ -155,8 +156,56 @@ func TestMemberFetchAndCache(t *testing.T) {
 	if err != nil || string(got) != "AAAA" || len(fa.log) != 0 || c2.Stats.CacheHits != 1 {
 		t.Fatalf("cached fetch: %q %v requests=%v", got, err, fa.log)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "cache", DefaultItem, "index.json")); err != nil {
-		t.Error(err)
+	for _, f := range []string{"index.json", "zips/dkong.zip"} {
+		if _, err := os.Stat(filepath.Join(dir, "cache", DefaultItem, filepath.FromSlash(f))); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestSmallZipServesAllItsFiles(t *testing.T) {
+	files := map[string][]byte{}
+	for i := range 25 {
+		files[fmt.Sprintf("p%02d.bin", i)] = []byte(strings.Repeat(string(rune('a'+i)), 100))
+	}
+	fa := &fakeArchive{zips: map[string][]byte{"game.zip": makeZip(t, files)}}
+	c := &Client{HTTP: fa}
+	for name, data := range files {
+		if got, err := c.Fetch(part("game.zip", name, data)); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if len(fa.log) != 2 {
+		t.Errorf("%d requests for 25 files, want the file list and the zip: %v", len(fa.log), fa.log)
+	}
+}
+
+func TestZipOfUnknownSizeComesFileByFile(t *testing.T) {
+	a := []byte("AAAA")
+	fa := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a})}}
+	c := &Client{HTTP: fa}
+	c.index = map[string]entry{"g.zip": {Path: folder + "/g.zip"}}
+	if got, err := c.Fetch(part("g.zip", "a.bin", a)); err != nil || !bytes.Equal(got, a) {
+		t.Fatalf("got %q %v", got, err)
+	}
+	if fa.count("/g.zip/a.bin") != 1 || fa.count("bytes=") != 0 {
+		t.Errorf("requests: %v", fa.log)
+	}
+}
+
+func TestWholeLimitByKindOfSet(t *testing.T) {
+	for _, c := range []struct {
+		item string
+		want int64
+	}{
+		{"", defaultWholeLimit},
+		{"mame-0.260-roms-non-merged", defaultWholeLimit},
+		{"MAME_0.224_ROMs_merged", smallZip},
+		{"some-other-item", smallZip},
+	} {
+		if got := (&Client{Item: c.item}).wholeLimit(); got != c.want {
+			t.Errorf("%q: %d, want %d", c.item, got, c.want)
+		}
 	}
 }
 

@@ -5,9 +5,11 @@ package local
 import (
 	"archive/zip"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/build"
@@ -105,5 +107,32 @@ func TestBrokenZipIsSkipped(t *testing.T) {
 	}
 	if len(logs) < 2 {
 		t.Errorf("no warning logged: %q", logs)
+	}
+}
+
+// BenchmarkFetchClone fetches a clone's parts, most of which are in its
+// parent zip: each part is looked for in the clone zip first.
+func BenchmarkFetchClone(b *testing.B) {
+	dir := b.TempDir()
+	b.Cleanup(wfs.Mount("mame", dir))
+	t := &testing.T{}
+	parent := map[string]string{}
+	for i := range 25 {
+		parent[fmt.Sprintf("p%02d.bin", i)] = strings.Repeat(string(rune('a'+i)), 64<<10)
+	}
+	writeZip(t, filepath.Join(dir, "parent.zip"), parent)
+	writeZip(t, filepath.Join(dir, "clone.zip"), map[string]string{"c.bin": "clone"})
+	var parts []mra.Part
+	for name, body := range parent {
+		parts = append(parts, part([]string{"clone.zip", "parent.zip"}, name, body))
+	}
+	for b.Loop() {
+		d := &Dir{Root: "mame"}
+		for _, p := range parts {
+			if _, err := d.Fetch(p); err != nil {
+				b.Fatal(err)
+			}
+		}
+		d.Close()
 	}
 }
