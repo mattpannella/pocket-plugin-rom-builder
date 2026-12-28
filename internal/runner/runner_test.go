@@ -315,3 +315,93 @@ func TestMAMEFolderIsTriedFirst(t *testing.T) {
 		t.Fatalf("rom %q %v", got, err)
 	}
 }
+
+func TestOneFilePerDataSlot(t *testing.T) {
+	e := setup(t)
+	lo, hi, snd := []byte("ACEG"), []byte("BDFH"), []byte("12345678")
+	e.http.zips["t3.zip"] = map[string][]byte{"lo": lo, "hi": hi, "snd": snd}
+	crc := func(b []byte) string { return fmt.Sprintf("%08x", crc32.ChecksumIEEE(b)) }
+	prog, cfg, sound := []byte("ABCDEFGH"), []byte{0x14, 0, 0, 0}, []byte("2143")
+	e.write(t, "Assets/t3/core/T3.mra", `<misterromdescription><setname>t3</setname>
+		<rom index="0" zip="t3.zip" slot="1" md5="None" asm_md5="`+record.MD5(prog)+`">
+			<interleave output="16"><part name="lo" crc="`+crc(lo)+`" map="01"/><part name="hi" crc="`+crc(hi)+`" map="10"/></interleave>
+		</rom>
+		<rom index="1" slot="2"><part>14 00 00 00</part></rom>
+		<rom index="6" zip="t3.zip" slot="6">
+			<interleave output="16"><part name="snd" crc="`+crc(snd)+`" length="4" map="12"/></interleave>
+		</rom>
+	</misterromdescription>`)
+	inst := func(cfgMD5 string) string {
+		return `{"instance":{"data_path":"","data_slots":[
+			{"id":1,"filename":"t3/rom_0.bin"},
+			{"id":2,"filename":"t3/rom_1.bin","md5":"` + cfgMD5 + `"},
+			{"id":6,"filename":"t3/rom_6.bin"}]}}`
+	}
+	e.write(t, "Assets/t3/core/T3.json", inst(record.MD5(cfg)))
+
+	st := run(e.runner())
+	if st.Built != 1 || len(st.Failed) != 0 {
+		t.Fatalf("%+v\n%s", st, strings.Join(e.logs, "\n"))
+	}
+	files := map[string][]byte{"rom_0.bin": prog, "rom_1.bin": cfg, "rom_6.bin": sound}
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(e.card, "Assets/t3/common/t3", name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: %q %v, want %q", name, got, err, want)
+		}
+	}
+	if logs := strings.Join(e.logs, "\n"); !strings.Contains(logs, "t3/rom_0.bin (8 bytes, asm_md5 ok)") ||
+		!strings.Contains(logs, "t3/rom_1.bin (4 bytes, instance md5 ok)") {
+		t.Errorf("logs:\n%s", logs)
+	}
+
+	if st := run(e.runner()); st.UpToDate != 1 || st.Built != 0 {
+		t.Fatalf("second run: %+v", st)
+	}
+
+	// one file gone: the game is built again
+	if err := os.Remove(filepath.Join(e.card, "Assets/t3/common/t3/rom_6.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if st := run(e.runner()); st.Built != 1 {
+		t.Fatalf("after a file was deleted: %+v", st)
+	}
+
+	// a slot md5 that doesn't match: nothing is written
+	if err := os.RemoveAll(filepath.Join(e.card, "Assets/t3/common/t3")); err != nil {
+		t.Fatal(err)
+	}
+	e.write(t, "Assets/t3/core/T3.json", inst(strings.Repeat("0", 32)))
+	st = run(e.runner())
+	if st.Built != 0 || len(st.Failed) != 1 || !strings.Contains(st.Failed[0], "rom_1.bin: built file md5") {
+		t.Fatalf("%+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(e.card, "Assets/t3/common/t3")); err == nil {
+		t.Error("files were written for a game that failed")
+	}
+}
+
+func TestOnlyMissingSlotFilesAreWritten(t *testing.T) {
+	e := setup(t)
+	e.write(t, "Assets/x/core/G.mra", `<misterromdescription><setname>g</setname>
+		<rom index="0" slot="1"><part>01 02</part></rom>
+		<rom index="1" slot="2"><part>03 04</part></rom>
+	</misterromdescription>`)
+	e.write(t, "Assets/x/core/G.json", `{"instance":{"data_slots":[{"id":1,"filename":"g/a.bin"},{"id":2,"filename":"g/b.bin"}]}}`)
+	// another tool's copy of a.bin, which the plugin must leave alone
+	e.write(t, "Assets/x/common/g/a.bin", "theirs")
+
+	st := run(e.runner())
+	if st.Built != 1 || len(st.Failed) != 0 {
+		t.Fatalf("%+v\n%s", st, strings.Join(e.logs, "\n"))
+	}
+	if got, _ := os.ReadFile(filepath.Join(e.card, "Assets/x/common/g/a.bin")); string(got) != "theirs" {
+		t.Errorf("a.bin was replaced: %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(e.card, "Assets/x/common/g/b.bin")); !bytes.Equal(got, []byte{3, 4}) {
+		t.Errorf("b.bin: %q", got)
+	}
+	if st := run(e.runner()); st.UpToDate != 1 || st.Built != 0 {
+		t.Fatalf("second run: %+v", st)
+	}
+}

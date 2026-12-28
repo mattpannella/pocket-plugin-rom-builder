@@ -287,3 +287,47 @@ func TestAsmMD5(t *testing.T) {
 		t.Errorf("asm_md5 %q %q, accepted %v", m.ROMs[0].AsmMD5, m.ROMs[1].AsmMD5, m.AcceptedMD5s())
 	}
 }
+
+func TestSlotOutputs(t *testing.T) {
+	m, err := Parse([]byte(`<misterromdescription><setname>t3</setname>
+		<rom index="0" zip="t3.zip" slot="1" md5="AA"><part name="p0"/></rom>
+		<rom index="1" slot="2"><part>14 00 00 00</part></rom>
+		<rom index="0" zip="t3.zip" slot="1" asm_md5="BB"><part name="p0b"/></rom>
+		<rom index="3" zip="t3.zip" slot=" 5 "><part name="g"/></rom>
+		<rom index="0" zip="t3.zip" slot="0x1"><part name="p0c"/></rom>
+		<rom index="2" zip="t3.zip"><part name="ignored"/></rom>
+	</misterromdescription>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.ROMs) != 0 || len(m.Outputs) != 3 {
+		t.Fatalf("roms %d outputs %+v", len(m.ROMs), m.Outputs)
+	}
+	if o := m.Outputs[0]; o.Slot != "1" || len(o.ROMs) != 3 || o.ROMs[1].AsmMD5 != "bb" {
+		t.Errorf("slot 1: %+v", o)
+	}
+	if m.Outputs[1].Slot != "2" || m.Outputs[2].Slot != "5" {
+		t.Errorf("slots %q %q", m.Outputs[1].Slot, m.Outputs[2].Slot)
+	}
+	sub := m.ForOutput(m.Outputs[0])
+	if sub.SetName != "t3" || len(sub.ROMs) != 3 || sub.Outputs != nil || strings.Join(sub.AcceptedMD5s(), ",") != "aa" {
+		t.Errorf("ForOutput: %+v", sub)
+	}
+	var names []string
+	for _, p := range m.Needs() {
+		names = append(names, p.Name)
+	}
+	if strings.Join(names, ",") != "p0,g" {
+		t.Errorf("needs %v, want the first recipe of each output", names)
+	}
+}
+
+func TestNormalizeSlot(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"1", "1"}, {` "1" `, "1"}, {"01", "1"}, {"010", "10"}, {"0x1F", "31"}, {"abc", "abc"}, {"", ""},
+	} {
+		if got := NormalizeSlot(c.in); got != c.want {
+			t.Errorf("NormalizeSlot(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

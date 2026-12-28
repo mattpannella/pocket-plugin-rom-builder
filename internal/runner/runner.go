@@ -139,14 +139,22 @@ func (r *Runner) Scan() (*State, error) {
 			st.Failed = append(st.Failed, fmt.Sprintf("%s: %v", display(j.MRAPath), err))
 			continue
 		}
-		target := scan.Target(j.CommonDir, j.MRAPath, m)
-		if other, dup := claimed[target]; dup {
-			st.Skipped = append(st.Skipped, fmt.Sprintf("%s: makes the same file as %s (%s); only that one is built",
-				display(j.MRAPath), display(other), path.Base(target)))
+		files, err := scan.Files(j.CommonDir, j.MRAPath, m)
+		if err != nil {
+			st.Failed = append(st.Failed, fmt.Sprintf("%s: %v", display(j.MRAPath), err))
 			continue
 		}
-		claimed[target] = j.MRAPath
-		if !r.rec().NeedsBuild(target, data) {
+		if f, other := firstClaimed(claimed, files); other != "" {
+			st.Skipped = append(st.Skipped, fmt.Sprintf("%s: makes the same file as %s (%s); only that one is built",
+				display(j.MRAPath), display(other), path.Base(f)))
+			continue
+		}
+		needed := false
+		for _, f := range files {
+			claimed[f.Path] = j.MRAPath
+			needed = needed || r.rec().NeedsBuild(f.Path, data)
+		}
+		if !needed {
 			st.UpToDate++
 			continue
 		}
@@ -162,6 +170,15 @@ func (r *Runner) Scan() (*State, error) {
 		}
 	}
 	return st, nil
+}
+
+func firstClaimed(claimed map[string]string, files []scan.File) (file, by string) {
+	for _, f := range files {
+		if other, ok := claimed[f.Path]; ok {
+			return f.Path, other
+		}
+	}
+	return "", ""
 }
 
 // Work builds every queued ROM.
@@ -199,37 +216,80 @@ func (r *Runner) buildOne(st *State, j scan.Job, n, of int) {
 		fail("%v", err)
 		return
 	}
-	r.log("%s: fetching %d file(s)...", label, len(m.Needs()))
-	res, err := r.Builder.Build(m, r.source())
-	var mismatch *build.MD5MismatchError
-	if errors.As(err, &mismatch) {
-		fail("%v; not written", err)
-		return
-	}
+	all, err := scan.Files(j.CommonDir, j.MRAPath, m)
 	if err != nil {
 		fail("%v", err)
 		return
 	}
-	rom := res.ROM
-	dest := scan.Target(j.CommonDir, j.MRAPath, m)
-	if err := wfs.ReplaceFile(dest, rom); err != nil {
-		fail("could not write %s: %v", display(dest), err)
+	// only the files that need it: one another tool put there stays as it is
+	rec := r.rec()
+	var files []scan.File
+	needs := map[string]bool{}
+	for _, f := range all {
+		if rec.NeedsBuild(f.Path, data) {
+			files = append(files, f)
+			for _, p := range f.MRA.Needs() {
+				needs[p.String()] = true
+			}
+		}
+	}
+	if len(files) == 0 {
+		st.UpToDate++
 		return
 	}
-	rec := r.rec()
-	rec.Set(dest, data, rom)
+	r.log("%s: fetching %d file(s)...", label, len(needs))
+	// build every file before writing any, so a game is never half built
+	results := make([]build.Result, len(files))
+	for i, f := range files {
+		name := ""
+		if len(all) > 1 {
+			name = path.Base(f.Path) + ": "
+		}
+		res, err := r.Builder.Build(f.MRA, r.source())
+		var mismatch *build.MD5MismatchError
+		if errors.As(err, &mismatch) {
+			fail("%s%v; nothing written", name, err)
+			return
+		}
+		if err != nil {
+			fail("%s%v", name, err)
+			return
+		}
+		if got := record.MD5(res.ROM); f.MD5 != "" && got != f.MD5 {
+			fail("%sbuilt file md5 %s doesn't match the instance JSON (%s); nothing written", name, got, f.MD5)
+			return
+		}
+		results[i] = res
+	}
+	for i, f := range files {
+		if err := wfs.ReplaceFile(f.Path, results[i].ROM); err != nil {
+			fail("could not write %s: %v", display(f.Path), err)
+			return
+		}
+		rec.Set(f.Path, data, results[i].ROM)
+		r.log("%s: built %s (%d bytes, %s)", label, strings.TrimPrefix(f.Path, j.CommonDir+"/"), len(results[i].ROM), checks(f, results[i]))
+	}
 	if err := rec.Save(); err != nil {
 		r.log("    (could not update the record of built ROMs: %v)", err)
 	}
 	st.Built++
-	check := "no md5 in MRA"
+}
+
+func checks(f scan.File, res build.Result) string {
+	var ok []string
 	switch {
-	case len(m.AcceptedMD5s()) > 0:
-		check = "md5 ok"
-	case m.ROMs[res.Recipe].AsmMD5 != "":
-		check = "asm_md5 ok"
+	case len(f.MRA.AcceptedMD5s()) > 0:
+		ok = append(ok, "md5 ok")
+	case f.MRA.ROMs[res.Recipe].AsmMD5 != "":
+		ok = append(ok, "asm_md5 ok")
 	}
-	r.log("%s: built %s (%d bytes, %s)", label, path.Base(dest), len(rom), check)
+	if f.MD5 != "" {
+		ok = append(ok, "instance md5 ok")
+	}
+	if len(ok) == 0 {
+		return "no md5 in MRA"
+	}
+	return strings.Join(ok, ", ")
 }
 
 // Summary prints the end-of-run report.

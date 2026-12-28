@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -72,7 +73,10 @@ type ROM struct {
 	Types []string
 	MD5   string // lower-case hex, "" when absent or "none"
 	// AsmMD5 is JotEgo's asm_md5: the md5 of the assembled ROM before patches.
-	AsmMD5  string
+	AsmMD5 string
+	// Slot is the instance JSON data slot id the recipe's file fills, from
+	// the slot attribute. "" = none.
+	Slot    string
 	Items   []Item
 	Patches []Patch
 }
@@ -81,7 +85,24 @@ type MRA struct {
 	Name        string
 	SetName     string
 	MAMEVersion string
-	ROMs        []ROM // index 0 only, in document order
+	ROMs        []ROM // index 0 recipes without a slot, in document order
+	// Outputs are set when the MRA's <rom> elements name data slots: one per
+	// slot, in document order. An MRA with outputs builds them instead of
+	// ROMs.
+	Outputs []Output
+}
+
+type Output struct {
+	Slot string
+	ROMs []ROM // alternative recipes, in document order
+}
+
+// ForOutput is the MRA with only that output's recipes as its ROMs, for a
+// builder.
+func (m *MRA) ForOutput(o Output) *MRA {
+	sub := *m
+	sub.ROMs, sub.Outputs = o.ROMs, nil
+	return &sub
 }
 
 type node struct {
@@ -134,24 +155,55 @@ func Parse(data []byte) (*MRA, error) {
 				continue
 			}
 			idx, _ := c.attr("index")
-			if atoi(idx) != 0 {
+			slot, _ := c.attr("slot")
+			slot = NormalizeSlot(slot)
+			if slot == "" && atoi(idx) != 0 {
 				continue
 			}
 			rom, err := readROM(c)
 			if err != nil {
 				return err
 			}
-			m.ROMs = append(m.ROMs, rom)
+			rom.Slot = slot
+			if slot == "" {
+				m.ROMs = append(m.ROMs, rom)
+			} else {
+				m.addOutput(rom)
+			}
 		}
 		return nil
 	}
 	if err := walk(&root); err != nil {
 		return nil, err
 	}
-	if len(m.ROMs) == 0 {
+	if len(m.ROMs) == 0 && len(m.Outputs) == 0 {
 		return nil, errors.New(`no <rom index="0"> in MRA`)
 	}
 	return m, nil
+}
+
+// NormalizeSlot lets 1, "1", " 01" and "0x1" name the same data slot: ids
+// are decimal unless they start with 0x.
+func NormalizeSlot(id string) string {
+	id = strings.TrimSpace(strings.Trim(strings.TrimSpace(id), `"`))
+	digits, base := id, 10
+	if len(id) > 2 && (id[:2] == "0x" || id[:2] == "0X") {
+		digits, base = id[2:], 16
+	}
+	if n, err := strconv.ParseUint(digits, base, 32); err == nil {
+		return strconv.FormatUint(n, 10)
+	}
+	return id
+}
+
+func (m *MRA) addOutput(rom ROM) {
+	for i := range m.Outputs {
+		if m.Outputs[i].Slot == rom.Slot {
+			m.Outputs[i].ROMs = append(m.Outputs[i].ROMs, rom)
+			return
+		}
+	}
+	m.Outputs = append(m.Outputs, Output{Slot: rom.Slot, ROMs: []ROM{rom}})
 }
 
 func readROM(n *node) (ROM, error) {
@@ -322,7 +374,8 @@ func (r ROM) Parts() []Part {
 	return out
 }
 
-// Needs lists the distinct files the primary recipe must fetch. Parts with
+// Needs lists the distinct files the primary recipe (of each output) must
+// fetch. Parts with
 // embedded data as a fallback are left out: they don't have to be found.
 func (m *MRA) Needs() []Part {
 	seen := map[string]bool{}
@@ -343,7 +396,12 @@ func (m *MRA) Needs() []Part {
 			}
 		}
 	}
-	add(m.ROMs[0].Items)
+	if len(m.Outputs) == 0 {
+		add(m.ROMs[0].Items)
+	}
+	for _, o := range m.Outputs {
+		add(o.ROMs[0].Items)
+	}
 	return out
 }
 

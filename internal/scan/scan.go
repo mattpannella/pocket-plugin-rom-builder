@@ -68,48 +68,121 @@ func walk(dir string, found func(string)) (unreadable []string) {
 // hidden is true for dot files, which include macOS "._" resource files.
 func hidden(name string) bool { return strings.HasPrefix(name, ".") }
 
-// Target is where an MRA's ROM goes: the .rom file named by the instance JSON
-// next to the MRA (same name, .json), else ROMName, in commonDir.
+// File is one file an MRA builds.
+type File struct {
+	Path string
+	MD5  string   // from the instance JSON's data slot; "" = none
+	MRA  *mra.MRA // the recipes that build it
+}
+
+// Files lists what an MRA builds. An MRA whose <rom> elements name data
+// slots builds one file per slot, named by the instance JSON next to the MRA
+// (same name, .json); any other builds one ROM, at Target.
+func Files(commonDir, mraPath string, m *mra.MRA) ([]File, error) {
+	if len(m.Outputs) == 0 {
+		f := File{Path: commonDir + "/" + ROMName(m, mraPath), MRA: m}
+		if s, ok := romSlot(instanceSlots(mraPath)); ok {
+			f.Path, f.MD5 = commonDir+"/"+s.Path, s.MD5
+		}
+		return []File{f}, nil
+	}
+	slots := instanceSlots(mraPath)
+	if slots == nil {
+		return nil, fmt.Errorf("the MRA fills data slots, but %s is missing or invalid", path.Base(instanceFile(mraPath)))
+	}
+	var files []File
+	seen := map[string]string{}
+	for _, o := range m.Outputs {
+		s, ok := findSlot(slots, o.Slot)
+		if !ok {
+			return nil, fmt.Errorf("data slot %s is not in %s, or its file is outside common", o.Slot, path.Base(instanceFile(mraPath)))
+		}
+		key := strings.ToLower(s.Path)
+		if other, dup := seen[key]; dup {
+			return nil, fmt.Errorf("data slots %s and %s both name %s", other, o.Slot, s.Path)
+		}
+		seen[key] = o.Slot
+		files = append(files, File{Path: commonDir + "/" + s.Path, MD5: s.MD5, MRA: m.ForOutput(o)})
+	}
+	return files, nil
+}
+
+// Target is where a single-ROM MRA's ROM goes: the .rom file named by the
+// instance JSON next to the MRA, else ROMName, in commonDir.
 func Target(commonDir, mraPath string, m *mra.MRA) string {
-	if name, ok := instanceROM(strings.TrimSuffix(mraPath, path.Ext(mraPath)) + ".json"); ok {
-		return commonDir + "/" + name
+	if s, ok := romSlot(instanceSlots(mraPath)); ok {
+		return commonDir + "/" + s.Path
 	}
 	return commonDir + "/" + ROMName(m, mraPath)
 }
 
-func instanceROM(file string) (string, bool) {
-	data, err := wfs.ReadFile(file)
-	if err != nil {
-		return "", false
-	}
-	return romSlot(data)
+type slot struct {
+	ID   string
+	Path string // under common; "" when it would leave common
+	MD5  string
 }
 
-// romSlot returns the .rom data slot of an instance JSON, as a path under
-// common. Anything that would leave common is ignored.
-func romSlot(data []byte) (string, bool) {
+func instanceFile(mraPath string) string {
+	return strings.TrimSuffix(mraPath, path.Ext(mraPath)) + ".json"
+}
+
+func instanceSlots(mraPath string) []slot {
+	data, err := wfs.ReadFile(instanceFile(mraPath))
+	if err != nil {
+		return nil
+	}
+	return parseSlots(data)
+}
+
+// parseSlots reads an instance JSON's data slots; nil when it isn't valid.
+func parseSlots(data []byte) []slot {
 	var doc struct {
 		Instance struct {
 			DataPath  string `json:"data_path"`
 			DataSlots []struct {
-				Filename string `json:"filename"`
+				ID       json.RawMessage `json:"id"`
+				Filename string          `json:"filename"`
+				MD5      string          `json:"md5"`
 			} `json:"data_slots"`
 		} `json:"instance"`
 	}
 	if json.Unmarshal(data, &doc) != nil {
-		return "", false
+		return nil
 	}
+	slots := []slot{}
 	for _, s := range doc.Instance.DataSlots {
-		if !strings.EqualFold(path.Ext(s.Filename), ".rom") {
-			continue
-		}
 		name := path.Clean(strings.ReplaceAll(path.Join(doc.Instance.DataPath, s.Filename), "\\", "/"))
-		if name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") {
-			return "", false
+		if s.Filename == "" || name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") {
+			name = ""
 		}
-		return name, true
+		slots = append(slots, slot{
+			ID:   mra.NormalizeSlot(string(s.ID)),
+			Path: name,
+			MD5:  strings.ToLower(strings.TrimSpace(s.MD5)),
+		})
 	}
-	return "", false
+	return slots
+}
+
+func findSlot(slots []slot, id string) (slot, bool) {
+	id = mra.NormalizeSlot(id)
+	for _, s := range slots {
+		if s.ID == id && s.Path != "" {
+			return s, true
+		}
+	}
+	return slot{}, false
+}
+
+// romSlot is the first .rom data slot; a .rom slot whose file would leave
+// common is ignored.
+func romSlot(slots []slot) (slot, bool) {
+	for _, s := range slots {
+		if strings.EqualFold(path.Ext(s.Path), ".rom") {
+			return s, true
+		}
+	}
+	return slot{}, false
 }
 
 // ROMName is the file name cores' instance JSONs expect for an MRA's ROM.

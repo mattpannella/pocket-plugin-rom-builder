@@ -148,24 +148,80 @@ func TestTargetFromInstanceJSON(t *testing.T) {
 	}
 }
 
-func FuzzRomSlot(f *testing.F) {
+func TestFiles(t *testing.T) {
+	const slots = `{"instance":{"data_path":"","data_slots":[
+		{"id":1,"filename":"t3/rom_0.bin","md5":"AABB"},
+		{"id":"2","filename":"t3/rom_1.bin"},
+		{"id":"0x5","filename":"t3/rom_3b.bin"},
+		{"id":9,"filename":"../../evil.bin"},
+		{"id":10,"filename":"T3/ROM_0.bin"}]}}`
+	card(t, map[string]string{
+		"Assets/p/core/T3.json":     slots,
+		"Assets/p/core/Legacy.json": `{"instance":{"data_slots":[{"id":0,"filename":"game.rom","md5":"CC"}]}}`,
+	})
+	common := "pocket/Assets/p/common"
+	multi := func(ids ...string) *mra.MRA {
+		m := &mra.MRA{SetName: "t3"}
+		for _, id := range ids {
+			m.Outputs = append(m.Outputs, mra.Output{Slot: id, ROMs: []mra.ROM{{Slot: id}}})
+		}
+		return m
+	}
+
+	files, err := Files(common, "pocket/Assets/p/core/T3.mra", multi("1", "2", "5"))
+	if err != nil || len(files) != 3 {
+		t.Fatalf("%+v %v", files, err)
+	}
+	for i, want := range []File{
+		{Path: common + "/t3/rom_0.bin", MD5: "aabb"},
+		{Path: common + "/t3/rom_1.bin"},
+		{Path: common + "/t3/rom_3b.bin"},
+	} {
+		if files[i].Path != want.Path || files[i].MD5 != want.MD5 || len(files[i].MRA.ROMs) != 1 {
+			t.Errorf("file %d: %+v, want %+v", i, files[i], want)
+		}
+	}
+
+	for _, c := range []struct{ name, mra, slot string }{
+		{"slot not in the json", "T3", "3"},
+		{"slot file leaves common", "T3", "9"},
+		{"no instance json", "None", "1"},
+		{"two slots naming one file", "T3", "1,10"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := Files(common, "pocket/Assets/p/core/"+c.mra+".mra", multi(strings.Split(c.slot, ",")...)); err == nil {
+				t.Error("no error")
+			}
+		})
+	}
+
+	files, err = Files(common, "pocket/Assets/p/core/Legacy.mra", &mra.MRA{SetName: "x", ROMs: []mra.ROM{{}}})
+	if err != nil || len(files) != 1 || files[0].Path != common+"/game.rom" || files[0].MD5 != "cc" {
+		t.Errorf("single ROM: %+v %v", files, err)
+	}
+}
+
+func FuzzParseSlots(f *testing.F) {
 	for _, s := range []string{
 		`{"instance":{"data_path":"","data_slots":[{"filename":"game.rom"}]}}`,
 		`{"instance":{"data_path":"arcade/","data_slots":[{"filename":"sub.rom"}]}}`,
 		`{"instance":{"data_path":"../../","data_slots":[{"filename":"evil.rom"}]}}`,
 		`{"instance":{"data_path":"a\\..\\..","data_slots":[{"filename":"x.ROM"}]}}`,
 		`{"instance":{"data_path":"/abs","data_slots":[{"filename":"x.rom"}]}}`,
+		`{"instance":{"data_slots":[{"id":1,"filename":"t3/rom_0.bin","md5":"AB"},{"id":"0x2","filename":"../x.bin"}]}}`,
 	} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		name, ok := romSlot(data)
-		if !ok {
-			return
-		}
-		if name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") ||
-			strings.Contains(name, "\\") || path.Clean(name) != name {
-			t.Fatalf("romSlot gave %q, which can leave common", name)
+		for _, s := range parseSlots(data) {
+			name := s.Path
+			if name == "" {
+				continue
+			}
+			if name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") ||
+				strings.Contains(name, "\\") || path.Clean(name) != name {
+				t.Fatalf("slot %s gave %q, which can leave common", s.ID, name)
+			}
 		}
 	})
 }

@@ -1,5 +1,5 @@
 {
-  "spec_version": 2,
+  "runtime_version": 2,
   "name": "Arcade ROM Builder",
   "description": "Builds arcade ROMs from MRAs shipped with arcade cores. Local MAME set not required",
   "allowed_hosts": ["archive.org", "*.archive.org"],
