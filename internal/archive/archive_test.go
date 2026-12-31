@@ -28,6 +28,7 @@ type fakeArchive struct {
 	zips        map[string][]byte // zip name → bytes
 	noMembers   bool              // archive.org can't find any file by name
 	ignoreRange bool
+	updated     int64 // item_last_updated
 	log         []string
 }
 
@@ -58,18 +59,20 @@ func (f *fakeArchive) Get(u string, headers map[string]string) (Response, error)
 	}
 	p := pu.Path
 	switch {
+	case p == "/metadata/"+NonMergedItem+"/item_last_updated":
+		return Response{200, []byte(fmt.Sprintf(`{"result":%d}`, f.updated))}, nil
 	case p == "/metadata/empty":
 		return Response{200, []byte("{}")}, nil // archive.org's answer for an item that doesn't exist
-	case p == "/metadata/"+DefaultItem:
+	case p == "/metadata/"+NonMergedItem:
 		var files []map[string]string
 		for name, data := range f.zips {
 			files = append(files, map[string]string{"name": folder + "/" + name, "size": strconv.Itoa(len(data))})
 		}
 		files = append(files, map[string]string{"name": "readme.txt", "size": "3"})
-		b, _ := json.Marshal(map[string]any{"files": files})
+		b, _ := json.Marshal(map[string]any{"files": files, "item_last_updated": f.updated})
 		return Response{200, b}, nil
-	case strings.HasPrefix(p, "/download/"+DefaultItem+"/"+folder+"/"):
-		rest := strings.TrimPrefix(p, "/download/"+DefaultItem+"/"+folder+"/")
+	case strings.HasPrefix(p, "/download/"+NonMergedItem+"/"+folder+"/"):
+		rest := strings.TrimPrefix(p, "/download/"+NonMergedItem+"/"+folder+"/")
 		zipName, member, isMember := strings.Cut(rest, "/")
 		data, ok := f.zips[zipName]
 		if !ok {
@@ -136,7 +139,7 @@ func TestMemberFetchAndCache(t *testing.T) {
 		"dkong.zip":   makeZip(t, map[string][]byte{"a.bin": a}),
 		"namco51.zip": makeZip(t, map[string][]byte{"n.bin": []byte("NN")}),
 	}}
-	c := &Client{HTTP: fa, Cache: CacheDir("host/cache", "")}
+	c := &Client{Item: NonMergedItem, HTTP: fa, Cache: CacheDir("host/cache", NonMergedItem)}
 	got, err := c.Fetch(part("clone.zip|dkong.zip", "a.bin", a))
 	if err != nil || string(got) != "AAAA" {
 		t.Fatalf("got %q, %v", got, err)
@@ -149,15 +152,16 @@ func TestMemberFetchAndCache(t *testing.T) {
 		t.Errorf("zip path not escaped: %s", fa.log[1])
 	}
 
-	// a second client (next run) is served from the disk cache, index included
+	// a second client (next run) is served from the disk cache, index
+	// included: the only request asks whether the item has changed
 	fa.log = nil
-	c2 := &Client{HTTP: fa, Cache: CacheDir("host/cache", "")}
+	c2 := &Client{Item: NonMergedItem, HTTP: fa, Cache: CacheDir("host/cache", NonMergedItem)}
 	got, err = c2.Fetch(part("clone.zip|dkong.zip", "a.bin", a))
-	if err != nil || string(got) != "AAAA" || len(fa.log) != 0 || c2.Stats.CacheHits != 1 {
+	if err != nil || string(got) != "AAAA" || len(fa.log) != 1 || !strings.Contains(fa.log[0], "/item_last_updated") || c2.Stats.CacheHits != 1 {
 		t.Fatalf("cached fetch: %q %v requests=%v", got, err, fa.log)
 	}
 	for _, f := range []string{"index.json", "zips/dkong.zip"} {
-		if _, err := os.Stat(filepath.Join(dir, "cache", DefaultItem, filepath.FromSlash(f))); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, "cache", NonMergedItem, filepath.FromSlash(f))); err != nil {
 			t.Error(err)
 		}
 	}
@@ -169,7 +173,7 @@ func TestSmallZipServesAllItsFiles(t *testing.T) {
 		files[fmt.Sprintf("p%02d.bin", i)] = []byte(strings.Repeat(string(rune('a'+i)), 100))
 	}
 	fa := &fakeArchive{zips: map[string][]byte{"game.zip": makeZip(t, files)}}
-	c := &Client{HTTP: fa}
+	c := &Client{Item: NonMergedItem, HTTP: fa}
 	for name, data := range files {
 		if got, err := c.Fetch(part("game.zip", name, data)); err != nil || !bytes.Equal(got, data) {
 			t.Fatalf("%s: %v", name, err)
@@ -183,7 +187,7 @@ func TestSmallZipServesAllItsFiles(t *testing.T) {
 func TestZipOfUnknownSizeComesFileByFile(t *testing.T) {
 	a := []byte("AAAA")
 	fa := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a})}}
-	c := &Client{HTTP: fa}
+	c := &Client{Item: NonMergedItem, HTTP: fa}
 	c.index = map[string]entry{"g.zip": {Path: folder + "/g.zip"}}
 	if got, err := c.Fetch(part("g.zip", "a.bin", a)); err != nil || !bytes.Equal(got, a) {
 		t.Fatalf("got %q %v", got, err)
@@ -198,8 +202,9 @@ func TestWholeLimitByKindOfSet(t *testing.T) {
 		item string
 		want int64
 	}{
-		{"", defaultWholeLimit},
-		{"mame-0.260-roms-non-merged", defaultWholeLimit},
+		{"", DefaultMaxResponse - responseMargin},
+		{"mame-0.260-roms-non-merged", DefaultMaxResponse - responseMargin},
+		{DefaultItem, DefaultMaxResponse - responseMargin},
 		{"MAME_0.224_ROMs_merged", smallZip},
 		{"some-other-item", smallZip},
 	} {
@@ -207,13 +212,81 @@ func TestWholeLimitByKindOfSet(t *testing.T) {
 			t.Errorf("%q: %d, want %d", c.item, got, c.want)
 		}
 	}
+	// a host allowing bigger responses gets bigger whole downloads
+	if got := (&Client{Item: DefaultItem, MaxResponse: 100 << 20}).wholeLimit(); got != 90<<20 {
+		t.Errorf("100 MiB host limit: %d", got)
+	}
+	if got := (&Client{Item: "MAME_0.224_ROMs_merged", MaxResponse: 100 << 20}).wholeLimit(); got != smallZip {
+		t.Errorf("merged set with a 100 MiB host limit: %d", got)
+	}
+	if got := (&Client{MaxResponse: 12 << 20}).wholeLimit(); got != smallZip {
+		t.Errorf("small host limit: %d", got)
+	}
+}
+
+func TestFileListIsRefreshedWhenTheItemChanges(t *testing.T) {
+	host(t)
+	a := []byte("AAAA")
+	fa := &fakeArchive{updated: 100, zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a})}}
+	newClient := func() *Client {
+		return &Client{Item: NonMergedItem, HTTP: fa, Cache: CacheDir("host/cache", NonMergedItem)}
+	}
+	if _, err := newClient().Fetch(part("g.zip", "a.bin", a)); err != nil {
+		t.Fatal(err)
+	}
+
+	// a zip added to the item later is found once the item says it changed
+	b := []byte("BBBB")
+	fa.zips["new.zip"] = makeZip(t, map[string][]byte{"b.bin": b})
+	if _, err := newClient().Fetch(part("new.zip", "b.bin", b)); err == nil {
+		t.Fatal("found a zip the unchanged item's cached list doesn't have")
+	}
+	fa.updated = 200
+	fa.log = nil
+	if got, err := newClient().Fetch(part("new.zip", "b.bin", b)); err != nil || !bytes.Equal(got, b) {
+		t.Fatalf("after the item changed: %q %v", got, err)
+	}
+	if fa.count("/metadata/"+NonMergedItem+" ") != 1 {
+		t.Errorf("file list not downloaded again: %v", fa.log)
+	}
+
+	// offline, the cached list is still used
+	c := newClient()
+	c.HTTP = downHTTP{}
+	if err := c.LoadIndex(); err != nil || c.index["new.zip"].Size == 0 {
+		t.Errorf("offline: %v", err)
+	}
+}
+
+func TestMovedZipRefreshesTheFileList(t *testing.T) {
+	host(t)
+	a := []byte("AAAA")
+	fa := &fakeArchive{updated: 100, zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a})}}
+	newClient := func() *Client {
+		return &Client{Item: NonMergedItem, HTTP: fa, Cache: CacheDir("host/cache", NonMergedItem)}
+	}
+	if err := newClient().LoadIndex(); err != nil {
+		t.Fatal(err)
+	}
+	// the cached list still names the zip's old folder
+	stale := fmt.Sprintf(`{"g.zip":{"path":"old folder/g.zip","size":%d}}`, len(fa.zips["g.zip"]))
+	if err := wfs.WriteFile("host/cache/"+NonMergedItem+"/index.json", []byte(stale)); err != nil {
+		t.Fatal(err)
+	}
+	fa.log = nil
+	if got, err := newClient().Fetch(part("g.zip", "a.bin", a)); err != nil || !bytes.Equal(got, a) {
+		t.Fatalf("got %q %v; requests %v", got, err, fa.log)
+	}
+	if fa.count("/metadata/"+NonMergedItem+" ") != 1 {
+		t.Errorf("file list not downloaded again once: %v", fa.log)
+	}
 }
 
 func TestNameFallbackWhenCRCDiffers(t *testing.T) {
 	host(t)
 	fa := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"p.bin": []byte("v2")})}}
 	var logs []string
-	c := &Client{HTTP: fa, Log: func(s string) { logs = append(logs, s) }}
+	c := &Client{Item: NonMergedItem, HTTP: fa, Log: func(s string) { logs = append(logs, s) }}
 	p := part("g.zip", "p.bin", []byte("v1"))
 	got, err := c.Fetch(p)
 	if err != nil || string(got) != "v2" {
@@ -226,7 +299,7 @@ func TestNameFallbackWhenCRCDiffers(t *testing.T) {
 
 func TestMissing(t *testing.T) {
 	fa := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"p.bin": []byte("x")})}}
-	c := &Client{HTTP: fa}
+	c := &Client{Item: NonMergedItem, HTTP: fa}
 	if _, err := c.Fetch(part("nope.zip|other.zip", "p.bin", []byte("x"))); err == nil || !strings.Contains(err.Error(), "none of") {
 		t.Errorf("unknown zips: %v", err)
 	}
@@ -264,7 +337,7 @@ func TestRetriesWhenBusy(t *testing.T) {
 	a := []byte("AAAA")
 	fa := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a})}}
 	var slept []time.Duration
-	c := &Client{HTTP: &busyHTTP{inner: fa, n: 3}, Sleep: func(d time.Duration) { slept = append(slept, d) }}
+	c := &Client{Item: NonMergedItem, HTTP: &busyHTTP{inner: fa, n: 3}, Sleep: func(d time.Duration) { slept = append(slept, d) }}
 	if got, err := c.Fetch(part("g.zip", "a.bin", a)); err != nil || string(got) != "AAAA" {
 		t.Fatalf("got %q, %v", got, err)
 	}
@@ -272,7 +345,7 @@ func TestRetriesWhenBusy(t *testing.T) {
 		t.Errorf("slept %v", slept)
 	}
 	// gives up after the last delay
-	c = &Client{HTTP: &busyHTTP{inner: fa, n: 100}, Sleep: func(time.Duration) {}}
+	c = &Client{Item: NonMergedItem, HTTP: &busyHTTP{inner: fa, n: 100}, Sleep: func(time.Duration) {}}
 	if _, err := c.Fetch(part("g.zip", "a.bin", a)); err == nil {
 		t.Error("expected an error when archive.org stays busy")
 	}
@@ -285,7 +358,7 @@ func TestMergedStyleNames(t *testing.T) {
 		"parent.zip": makeZip(t, map[string][]byte{"p.bin": []byte("parent")}),
 		"clone.zip":  makeZip(t, map[string][]byte{"x.bin": x}),
 	}}
-	c := &Client{HTTP: fa}
+	c := &Client{Item: NonMergedItem, HTTP: fa}
 	if got, err := c.Fetch(part("parent.zip", "clone/x.bin", x)); err != nil || !bytes.Equal(got, x) {
 		t.Fatalf("non-merged: got %q, %v", got, err)
 	}
@@ -296,7 +369,7 @@ func TestMergedStyleNames(t *testing.T) {
 	fa = &fakeArchive{zips: map[string][]byte{
 		"parent.zip": makeZip(t, map[string][]byte{"p.bin": []byte("parent"), "clone/x.bin": x}),
 	}}
-	c = &Client{HTTP: fa}
+	c = &Client{Item: NonMergedItem, HTTP: fa}
 	if got, err := c.Fetch(part("parent.zip", "clone/x.bin", x)); err != nil || !bytes.Equal(got, x) {
 		t.Fatalf("merged: got %q, %v", got, err)
 	}
@@ -312,7 +385,7 @@ func TestChain(t *testing.T) {
 	a := []byte("AAAA")
 	empty := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"other.bin": []byte("zz")})}}
 	full := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a})}}
-	ch := Chain{{HTTP: empty}, {HTTP: full}}
+	ch := Chain{{Item: NonMergedItem, HTTP: empty}, {Item: NonMergedItem, HTTP: full}}
 	if got, err := ch.Fetch(part("g.zip", "a.bin", a)); err != nil || !bytes.Equal(got, a) {
 		t.Fatalf("got %q, %v", got, err)
 	}
@@ -355,6 +428,106 @@ func TestChainKinds(t *testing.T) {
 	if re, ok := ch.ForTypes([]string{"split"}).(Chain); !ok || re[0] != n || re[1] != m {
 		t.Errorf("ForTypes(split) changed the order")
 	}
+
+	main := &Client{Item: DefaultItem}
+	ch = Chain{main, n, m}
+	for _, types := range [][]string{{"merged"}, {"nonmerged"}, {"split"}} {
+		if re, ok := ch.ForTypes(types).(Chain); !ok || re[0] != main {
+			t.Errorf("ForTypes(%v) moved the main source from first place", types)
+		}
+	}
+}
+
+func TestParseMetadataPrefersNewestUpdate(t *testing.T) {
+	idx, err := parseMetadata([]byte(`{"files":[
+		{"name":"MAME ROMs (non-merged)/swa.zip","size":"1"},
+		{"name":"MAME ROMs (non-merged) (v0.288 to v0.289) - Update/swa.zip","size":"2"},
+		{"name":"MAME ROMs (non-merged) (v0.281 to v0.282) - Update/swa.zip","size":"3"},
+		{"name":"MAME ROMs (non-merged) (v0.281 to v0.282) - Update/old.zip","size":"4"},
+		{"name":"MAME ROMs (non-merged)/old.zip","size":"5"},
+		{"name":"MAME ROMs (non-merged)/same.zip","size":"6"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]int64{"swa.zip": 2, "old.zip": 4, "same.zip": 6} {
+		if got := idx[key].Size; got != want {
+			t.Errorf("%s: took the copy of size %d, want %d (%s)", key, got, want, idx[key].Path)
+		}
+	}
+}
+
+func TestParseMetadataHBMAME(t *testing.T) {
+	idx, err := parseMetadata([]byte(`{"files":[
+		{"name":"hbmame/asteroid.zip","size":"1"},
+		{"name":"mame/asteroid.zip","size":"2"},
+		{"name":"hbmame/only.zip","size":"3"},
+		{"name":"cameltry.zip","size":"4"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"asteroid.zip":        "mame/asteroid.zip",
+		"hbmame/asteroid.zip": "hbmame/asteroid.zip",
+		"only.zip":            "hbmame/only.zip",
+		"hbmame/only.zip":     "hbmame/only.zip",
+		"cameltry.zip":        "cameltry.zip",
+	} {
+		if got := idx[key].Path; got != want {
+			t.Errorf("%s: %q, want %q", key, got, want)
+		}
+	}
+	if _, ok := idx["hbmame/cameltry.zip"]; ok {
+		t.Error("a MAME zip was listed as HBMAME")
+	}
+}
+
+// mainHTTP serves the main source's layout: zips under mame/ and hbmame/.
+type mainHTTP struct {
+	zips map[string][]byte // path in the item → zip
+	log  []string
+}
+
+func (m *mainHTTP) Get(u string, _ map[string]string) (Response, error) {
+	m.log = append(m.log, u)
+	pu, err := url.Parse(u)
+	if err != nil {
+		return Response{}, err
+	}
+	if pu.Path == "/metadata/"+DefaultItem {
+		var files []map[string]string
+		for p, data := range m.zips {
+			files = append(files, map[string]string{"name": p, "size": strconv.Itoa(len(data))})
+		}
+		b, _ := json.Marshal(map[string]any{"files": files})
+		return Response{200, b}, nil
+	}
+	if data, ok := m.zips[strings.TrimPrefix(pu.Path, "/download/"+DefaultItem+"/")]; ok {
+		return Response{200, data}, nil
+	}
+	return Response{404, nil}, nil
+}
+
+func TestMainSourceFirstThenFullSet(t *testing.T) {
+	mameData, hbData, onlyFull := []byte("mame build"), []byte("hbmame build"), []byte("pocket only")
+	main := &mainHTTP{zips: map[string][]byte{
+		"mame/game.zip":   makeZip(t, map[string][]byte{"p.bin": mameData}),
+		"hbmame/game.zip": makeZip(t, map[string][]byte{"p.bin": hbData}),
+	}}
+	full := &fakeArchive{zips: map[string][]byte{"pocket.zip": makeZip(t, map[string][]byte{"q.bin": onlyFull})}}
+	ch := Chain{&Client{Item: DefaultItem, HTTP: main}, &Client{Item: NonMergedItem, HTTP: full}}
+
+	if got, err := ch.Fetch(part("game.zip", "p.bin", mameData)); err != nil || !bytes.Equal(got, mameData) {
+		t.Errorf("mame zip: %q %v", got, err)
+	}
+	if got, err := ch.Fetch(part("hbmame/game.zip", "p.bin", hbData)); err != nil || !bytes.Equal(got, hbData) {
+		t.Errorf("hbmame zip: %q %v", got, err)
+	}
+	if len(full.log) != 0 {
+		t.Errorf("the full set was asked for zips the main source has: %v", full.log)
+	}
+	if got, err := ch.Fetch(part("pocket.zip", "q.bin", onlyFull)); err != nil || !bytes.Equal(got, onlyFull) {
+		t.Errorf("fallback: %q %v", got, err)
+	}
 }
 
 func noSleep(time.Duration) {}
@@ -366,7 +539,7 @@ func TestMissingItemIsSkipped(t *testing.T) {
 			fa := &fakeArchive{zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a, "b.bin": b})}}
 			var logs []string
 			logf := func(s string) { logs = append(logs, s) }
-			ch := Chain{{Item: item, HTTP: fa, Log: logf, Sleep: noSleep}, {HTTP: fa, Log: logf, Sleep: noSleep}}
+			ch := Chain{{Item: item, HTTP: fa, Log: logf, Sleep: noSleep}, {Item: NonMergedItem, HTTP: fa, Log: logf, Sleep: noSleep}}
 			for _, p := range []mra.Part{part("g.zip", "a.bin", a), part("g.zip", "b.bin", b)} {
 				if got, err := ch.Fetch(p); err != nil || len(got) == 0 {
 					t.Fatalf("%s: %q %v", p, got, err)

@@ -48,7 +48,7 @@ func zipOf(files map[string][]byte) []byte {
 func (f *fakeHTTP) Get(u string, _ map[string]string) (archive.Response, error) {
 	f.requests++
 	pu, _ := url.Parse(u)
-	if pu.Path == "/metadata/"+archive.DefaultItem {
+	if pu.Path == "/metadata/"+archive.NonMergedItem {
 		var files []map[string]string
 		for z, members := range f.zips {
 			files = append(files, map[string]string{"name": z, "size": strconv.Itoa(len(zipOf(members)))})
@@ -56,7 +56,7 @@ func (f *fakeHTTP) Get(u string, _ map[string]string) (archive.Response, error) 
 		b, _ := json.Marshal(map[string]any{"files": files})
 		return archive.Response{Status: 200, Body: b}, nil
 	}
-	z := strings.TrimPrefix(pu.Path, "/download/"+archive.DefaultItem+"/")
+	z := strings.TrimPrefix(pu.Path, "/download/"+archive.NonMergedItem+"/")
 	if members, ok := f.zips[z]; ok {
 		return archive.Response{Status: 200, Body: zipOf(members)}, nil
 	}
@@ -100,7 +100,7 @@ func (e *env) write(t *testing.T, rel, body string) {
 
 func (e *env) runner() *Runner {
 	return &Runner{
-		Cfg:     Config{Card: "pocket", CacheRoot: "host/cache", Record: "pocket/Plugins/rom-builder/built.json"},
+		Cfg:     Config{Card: "pocket", CacheRoot: "host/cache", Record: "pocket/Plugins/rom-builder/built.json", Items: []string{archive.NonMergedItem}},
 		HTTP:    e.http,
 		Builder: native.Builder{},
 		Log:     func(s string) { e.logs = append(e.logs, s) },
@@ -164,7 +164,8 @@ func TestRebuildAfterROMIsDeletedUsesCache(t *testing.T) {
 	}
 	e.http.requests = 0
 	st := run(e.runner())
-	if st.Built != 1 || e.http.requests != 0 {
+	// one request: whether the archive.org item changed since its file list was cached
+	if st.Built != 1 || e.http.requests != 1 {
 		t.Fatalf("%+v requests=%d", st, e.http.requests)
 	}
 }

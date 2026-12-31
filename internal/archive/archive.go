@@ -22,6 +22,7 @@ import (
 	"hash/crc32"
 	"net/url"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,11 +35,13 @@ import (
 
 const DefaultBase = "https://archive.org"
 
-// non-merged MAME set
-const DefaultItem = "mame-0.260-roms-non-merged"
+const DefaultItem = "retroautomate"
 
-// a merged mame set
-var DefaultItems = []string{DefaultItem, "MAME_0.224_ROMs_merged"}
+const NonMergedItem = "mame-roms-non-merged"
+
+var DefaultItems = []string{DefaultItem, NonMergedItem}
+
+var PreviousDefaultItems = []string{"mame-0.260-roms-non-merged", "MAME_0.224_ROMs_merged"}
 
 var ErrNotFound = build.ErrNotFound
 
@@ -69,22 +72,24 @@ func (s *Stats) Add(o Stats) {
 }
 
 type Client struct {
-	Base       string
-	Item       string
-	Cache      string // "" keeps everything in memory
-	HTTP       HTTP
-	Log        func(string)
-	Chunk      int64
-	WholeLimit int64 // zips up to this size are downloaded whole; 0 = by kind of set
-	Sleep      func(time.Duration)
+	Base        string
+	Item        string
+	Cache       string // "" keeps everything in memory
+	HTTP        HTTP
+	Log         func(string)
+	Chunk       int64
+	WholeLimit  int64 // zips up to this size are downloaded whole; 0 = by kind of set
+	MaxResponse int64 // the host's HTTP response limit; 0 = DefaultMaxResponse
+	Sleep       func(time.Duration)
 
 	Stats Stats
 
-	index    map[string]entry // by lower-case zip name
-	indexErr error            // kept so a missing item is only asked about once
-	mem      map[string][]byte
-	open     *openZip    // the zip read with ranges last, kept to serve its other parts
-	wholes   []*wholeZip // zips downloaded whole, most recently used first
+	index      map[string]entry // by lower-case zip name
+	indexErr   error            // kept so a missing item is only asked about once
+	indexFresh bool             // downloaded this run, not read from the cache
+	mem        map[string][]byte
+	open       *openZip    // the zip read with ranges last, kept to serve its other parts
+	wholes     []*wholeZip // zips downloaded whole, most recently used first
 }
 
 func (c *Client) base() string {
@@ -200,10 +205,51 @@ func (c *Client) loadIndex() error {
 	if data, ok := c.cacheRead("index.json"); ok {
 		var idx map[string]entry
 		if json.Unmarshal(data, &idx) == nil && len(idx) > 0 {
-			c.index = idx
-			return nil
+			stamp, _ := c.cacheRead("index-updated")
+			if c.indexCurrent(string(stamp)) {
+				c.index = idx
+				return nil
+			}
+			c.log("The file list of archive.org item %s has changed.", c.item())
 		}
 	}
+	return c.downloadIndex()
+}
+
+// indexCurrent reports whether the item is unchanged since its file list was
+// cached, by its item_last_updated (a 20-byte answer). It is asked once,
+// without retries: when it can't be had, offline say, the cached list is used.
+func (c *Client) indexCurrent(stamp string) bool {
+	if stamp == "" {
+		return false
+	}
+	c.Stats.Requests++
+	r, err := c.HTTP.Get(c.base()+"/metadata/"+url.PathEscape(c.item())+"/item_last_updated", nil)
+	if err != nil || r.Status != 200 {
+		return true
+	}
+	var v struct {
+		Result *int64 `json:"result"`
+	}
+	if json.Unmarshal(r.Body, &v) != nil || v.Result == nil {
+		return true
+	}
+	return strconv.FormatInt(*v.Result, 10) == stamp
+}
+
+// refreshIndex downloads a cached file list again, at most once a run, when a
+// zip it names has gone: the item was reorganised since.
+func (c *Client) refreshIndex() bool {
+	if c.indexFresh {
+		return false
+	}
+	c.log("    %s has moved files; downloading its file list again...", c.item())
+	c.index, c.open, c.wholes = nil, nil, nil
+	c.indexErr = c.downloadIndex()
+	return c.indexErr == nil
+}
+
+func (c *Client) downloadIndex() error {
 	c.log("Downloading the file list of archive.org item %s...", c.item())
 	if c.Cache != "" {
 		c.log("    (it's large, so this can take a minute; it is saved for later runs)")
@@ -222,9 +268,16 @@ func (c *Client) loadIndex() error {
 	if err != nil {
 		return fmt.Errorf("archive.org item %s: %w", c.item(), err)
 	}
-	c.index = idx
+	c.index, c.indexFresh = idx, true
 	if data, err := json.Marshal(idx); err == nil {
 		c.cacheWrite("index.json", data)
+		var meta struct {
+			Updated int64 `json:"item_last_updated"`
+		}
+		_ = json.Unmarshal(r.Body, &meta)
+		// "0" when unknown, so a later run keeps the list instead of
+		// downloading it every time
+		c.cacheWrite("index-updated", []byte(strconv.FormatInt(meta.Updated, 10)))
 	}
 	return nil
 }
@@ -242,26 +295,66 @@ func parseMetadata(body []byte) (map[string]entry, error) {
 		return nil, fmt.Errorf("unreadable metadata: %w", err)
 	}
 	idx := map[string]entry{}
-	// prefer the shallowest path when a zip name appears more than once
+	// when a zip name appears more than once, prefer MAME's over HBMAME's,
+	// then the newest update, then the shallowest path
 	slices.SortStableFunc(meta.Files, func(a, b metaFile) int {
+		if c := cmp.Compare(isHBMAME(a.Name), isHBMAME(b.Name)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(updateRank(b.Name), updateRank(a.Name)); c != 0 {
+			return c
+		}
 		return cmp.Compare(strings.Count(a.Name, "/"), strings.Count(b.Name, "/"))
 	})
 	for _, f := range meta.Files {
 		if !strings.EqualFold(path.Ext(f.Name), ".zip") {
 			continue
 		}
-		key := strings.ToLower(path.Base(f.Name))
-		if _, dup := idx[key]; dup {
-			continue
-		}
 		size, _ := strconv.ParseInt(f.Size, 10, 64)
-		idx[key] = entry{Path: f.Name, Size: size}
+		e := entry{Path: f.Name, Size: size}
+		base := strings.ToLower(path.Base(f.Name))
+		if _, dup := idx[base]; !dup {
+			idx[base] = e
+		}
+		// MRAs name HBMAME zips as "hbmame/x.zip"
+		if isHBMAME(f.Name) == 1 {
+			if _, dup := idx["hbmame/"+base]; !dup {
+				idx["hbmame/"+base] = e
+			}
+		}
 	}
 	if len(idx) == 0 {
 		// archive.org answers 200 with "{}" for an item that doesn't exist
 		return nil, fmt.Errorf("no zip files found (check archive_items in config.json): %w", ErrNotFound)
 	}
 	return idx, nil
+}
+
+var updateFolder = regexp.MustCompile(`\(v\d+\.\d+ to v(\d+)\.(\d+)\) - Update`)
+
+// updateRank is the MAME version a zip in a folder like "MAME ROMs
+// (non-merged) (v0.288 to v0.289) - Update" brings the set to (289), or 0
+// outside one. Such an item's main folder holds an older set: a zip that
+// changed since is newer in the latest update that has it (MAME 0.289 fixed
+// 315-5711.bin, which only the 0.289 update's swa.zip has).
+func updateRank(name string) int {
+	m := updateFolder.FindStringSubmatch(path.Dir(name))
+	if m == nil {
+		return 0
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	return major*1000 + minor
+}
+
+// isHBMAME is 1 for a zip in an hbmame folder, else 0 (sorted MAME first).
+func isHBMAME(name string) int {
+	for _, seg := range strings.Split(strings.ToLower(path.Dir(name)), "/") {
+		if seg == "hbmame" {
+			return 1
+		}
+	}
+	return 0
 }
 
 func escapePath(p string) string {
@@ -280,6 +373,17 @@ func (c *Client) zipURL(e entry) string {
 // written the merged-set way, "clone/file", is first looked for as "file" in
 // "clone.zip", where non-merged and split sets keep it.
 func (c *Client) Fetch(p mra.Part) ([]byte, error) {
+	b, err := c.fetchAny(p)
+	if errors.Is(err, errGone) && c.refreshIndex() {
+		return c.fetchAny(p)
+	}
+	return b, err
+}
+
+// errGone is a zip the cached file list names that archive.org no longer has.
+var errGone = errors.New("no longer there")
+
+func (c *Client) fetchAny(p mra.Part) ([]byte, error) {
 	dir, file, ok := strings.Cut(p.Name, "/")
 	mergedName := ok && dir != "" && file != "" && !strings.Contains(file, "/")
 	if mergedName {
@@ -413,17 +517,30 @@ func pick(zr *zip.Reader, p mra.Part, read func(*zip.File) ([]byte, error)) (mat
 }
 
 // wholeLimit is the largest zip downloaded whole. A non-merged zip holds just
-// one game, which needs nearly all of it; any other may hold clones the game
-// doesn't need, which would cost more to download than they save in requests.
+// one game, which needs nearly all of it. The main source's zips are merged, but
+// one game's Range requests still cost more: Street Fighter II took 53
+// requests and about a minute, against 10 s for all 30 MB of sf2.zip. A zip
+// from another set may hold many games, so only small ones come whole.
 func (c *Client) wholeLimit() int64 {
 	switch {
 	case c.WholeLimit > 0:
 		return c.WholeLimit
-	case c.nonMerged():
-		return defaultWholeLimit
+	case c.isMain() || c.nonMerged():
+		return max(c.maxResponse()-responseMargin, smallZip)
 	default:
 		return smallZip
 	}
+}
+
+func (c *Client) maxResponse() int64 {
+	if c.MaxResponse > 0 {
+		return c.MaxResponse
+	}
+	return DefaultMaxResponse
+}
+
+func (c *Client) isMain() bool {
+	return strings.EqualFold(c.item(), DefaultItem)
 }
 
 func (c *Client) nonMerged() bool {
@@ -456,6 +573,9 @@ func (c *Client) wholeZip(zipName string, size int64) (*wholeZip, error) {
 		r, err := c.get(c.zipURL(c.index[key]), nil)
 		if err != nil {
 			return nil, fmt.Errorf("could not download %s: %w", zipName, err)
+		}
+		if r.Status == 404 {
+			return nil, fmt.Errorf("%s: %w", zipName, errGone)
 		}
 		if r.Status != 200 || int64(len(r.Body)) != size {
 			return nil, fmt.Errorf("archive.org returned %d (%d bytes, expected %d) for %s", r.Status, len(r.Body), size, zipName)
@@ -553,7 +673,8 @@ func (ch Chain) ForTypes(types []string) build.Source {
 	}
 	var first, rest Chain
 	for _, c := range ch {
-		if want[mra.NormalizeSetKind(c.item())] {
+		// the main source holds the zips the MRA was made for, whatever its type
+		if c.isMain() || want[mra.NormalizeSetKind(c.item())] {
 			first = append(first, c)
 		} else {
 			rest = append(rest, c)

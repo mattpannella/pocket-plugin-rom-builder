@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	// defaultWholeLimit: Extism refuses any response over 50 MiB, so bigger
-	// zips are read with Range requests.
-	defaultWholeLimit = 40 << 20
+	// DefaultMaxResponse is extism's default http response size limit
+	DefaultMaxResponse = 50 << 20
+	// responseMargin keeps whole-zip downloads safely under the limit.
+	responseMargin = 10 << 20
 	// smallZip is downloaded whole from any kind of set.
 	smallZip = 4 << 20
 	// tailSize is read from the end of a zip to get its file list in one
@@ -107,6 +108,8 @@ func (r *rangeReader) fetch(off, n int64) ([]byte, error) {
 			// the server ignored Range and sent the whole file
 			out = append(out[:0], resp.Body[off:off+n]...)
 			return out, nil
+		case resp.Status == 404:
+			r.err = fmt.Errorf("%s: %w", r.name, errGone)
 		default:
 			r.err = fmt.Errorf("archive.org returned %d for part of %s", resp.Status, r.name)
 		}

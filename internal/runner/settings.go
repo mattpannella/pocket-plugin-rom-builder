@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/mattpannella/pocket-plugin-rom-builder/internal/archive"
@@ -50,8 +51,13 @@ func fileItems(s Settings) []string {
 	}
 	// a file from before archive_items that names only the old default gets
 	// the new defaults
-	if v := strings.TrimSpace(s.ArchiveItem); len(items) == 0 && v != "" && v != archive.DefaultItem {
+	if v := strings.TrimSpace(s.ArchiveItem); len(items) == 0 && v != "" && v != archive.PreviousDefaultItems[0] {
 		items = []string{v}
+	}
+	// and one written with the defaults from before the main source gets it
+	// too
+	if slices.Equal(items, archive.PreviousDefaultItems) {
+		return nil
 	}
 	return items
 }

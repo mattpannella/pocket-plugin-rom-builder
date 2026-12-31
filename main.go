@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/extism/go-pdk"
@@ -89,6 +90,12 @@ func newRunner() *runner.Runner {
 	}
 	if v, ok := pdk.GetConfig("archive_base"); ok && v != "" {
 		cfg.Base = v
+	}
+	// check host memory.max_http_response_bytes to allow bigger downloads
+	if v, ok := pdk.GetConfig("max_http_response_bytes"); ok {
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
+			cfg.MaxResponse = n
+		}
 	}
 	warn := func(s string) { println("    warning: " + s) }
 	return &runner.Runner{Cfg: cfg, HTTP: hostHTTP{}, Builder: native.Builder{Warn: warn}, Log: println}

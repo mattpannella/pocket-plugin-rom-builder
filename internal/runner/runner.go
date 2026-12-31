@@ -22,8 +22,10 @@ type Config struct {
 	CacheRoot string   // "" keeps downloads in memory
 	Items     []string // nil = archive.DefaultItems
 	Base      string   // "" = archive.DefaultBase
-	Record    string   // "" = don't keep a record of built ROMs
-	MAMEDir   string   // the user's own MAME set, tried before archive.org; "" = none
+	// MaxResponse is the host's HTTP response limit; 0 = Extism's default
+	MaxResponse int64
+	Record      string // "" = don't keep a record of built ROMs
+	MAMEDir     string // the user's own MAME set, tried before archive.org; "" = none
 }
 
 type State struct {
@@ -75,7 +77,7 @@ func (r *Runner) archive() archive.Chain {
 			if r.Cfg.CacheRoot != "" {
 				cache = archive.CacheDir(r.Cfg.CacheRoot, item)
 			}
-			r.chain = append(r.chain, &archive.Client{Base: r.Cfg.Base, Item: item, Cache: cache, HTTP: r.HTTP, Log: r.Log})
+			r.chain = append(r.chain, &archive.Client{Base: r.Cfg.Base, Item: item, Cache: cache, HTTP: r.HTTP, Log: r.Log, MaxResponse: r.Cfg.MaxResponse})
 		}
 	}
 	return r.chain
