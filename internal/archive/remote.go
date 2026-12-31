@@ -136,7 +136,7 @@ func (c *Client) remoteZip(zipName string) (*zip.Reader, *rangeReader, error) {
 		// the game needs most of its zip: downloading all at once is faster than a bunch of small requests
 		rr.ahead = int(c.chunk())
 	}
-	tailKey := "tails/" + safe(key)
+	tailKey := zipCacheKey("tails", key, e)
 	if b, ok := c.cacheRead(tailKey); ok && int64(len(b)) <= e.Size {
 		rr.spans = append(rr.spans, span{e.Size - int64(len(b)), b})
 	} else {
@@ -223,7 +223,7 @@ func (c *Client) chunk() int64 {
 	if c.Chunk > 0 {
 		return c.Chunk
 	}
-	return defaultChunk
+	return min(defaultChunk, c.safeResponse())
 }
 
 // unpack reads a file from a zip; the zip reader checks the CRC.

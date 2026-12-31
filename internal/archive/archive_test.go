@@ -11,7 +11,6 @@ import (
 	"hash/crc32"
 	"io"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -160,9 +159,9 @@ func TestMemberFetchAndCache(t *testing.T) {
 	if err != nil || string(got) != "AAAA" || len(fa.log) != 1 || !strings.Contains(fa.log[0], "/item_last_updated") || c2.Stats.CacheHits != 1 {
 		t.Fatalf("cached fetch: %q %v requests=%v", got, err, fa.log)
 	}
-	for _, f := range []string{"index.json", "zips/dkong.zip"} {
-		if _, err := os.Stat(filepath.Join(dir, "cache", NonMergedItem, filepath.FromSlash(f))); err != nil {
-			t.Error(err)
+	for _, f := range []string{"index.json", "zips/*-dkong.zip"} {
+		if m, _ := filepath.Glob(filepath.Join(dir, "cache", NonMergedItem, filepath.FromSlash(f))); len(m) != 1 {
+			t.Errorf("%s not cached: %v", f, m)
 		}
 	}
 }
@@ -219,8 +218,14 @@ func TestWholeLimitByKindOfSet(t *testing.T) {
 	if got := (&Client{Item: "MAME_0.224_ROMs_merged", MaxResponse: 100 << 20}).wholeLimit(); got != smallZip {
 		t.Errorf("merged set with a 100 MiB host limit: %d", got)
 	}
-	if got := (&Client{MaxResponse: 12 << 20}).wholeLimit(); got != smallZip {
-		t.Errorf("small host limit: %d", got)
+	// a low host limit is never exceeded, by whole zips or range requests
+	for _, limit := range []int64{12 << 20, 6 << 20, 2 << 20} {
+		for _, item := range []string{DefaultItem, NonMergedItem, "some-other-item"} {
+			c := &Client{Item: item, MaxResponse: limit}
+			if w, ch := c.wholeLimit(), c.chunk(); w > limit || ch > limit || w <= 0 || ch <= 0 {
+				t.Errorf("%s, %d byte host limit: whole %d, chunk %d", item, limit, w, ch)
+			}
+		}
 	}
 }
 
@@ -255,6 +260,62 @@ func TestFileListIsRefreshedWhenTheItemChanges(t *testing.T) {
 	c.HTTP = downHTTP{}
 	if err := c.LoadIndex(); err != nil || c.index["new.zip"].Size == 0 {
 		t.Errorf("offline: %v", err)
+	}
+}
+
+func TestFailedRefreshKeepsTheSavedFileList(t *testing.T) {
+	host(t)
+	a := []byte("AAAA")
+	fa := &fakeArchive{updated: 100, zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a})}}
+	if err := (&Client{Item: NonMergedItem, HTTP: fa, Cache: CacheDir("host/cache", NonMergedItem)}).LoadIndex(); err != nil {
+		t.Fatal(err)
+	}
+	// the item changed, but its file list can't be downloaded
+	fa.updated = 200
+	c := &Client{Item: NonMergedItem, HTTP: &failMetadata{fa}, Cache: CacheDir("host/cache", NonMergedItem), Sleep: func(time.Duration) {}}
+	if got, err := c.Fetch(part("g.zip", "a.bin", a)); err != nil || !bytes.Equal(got, a) {
+		t.Fatalf("changed item, failed download: %q %v", got, err)
+	}
+
+	// a moved zip whose refresh fails is not found, so the next archive is tried
+	stale := fmt.Sprintf(`{"g.zip":{"path":"old folder/g.zip","size":%d}}`, len(fa.zips["g.zip"]))
+	if err := wfs.WriteFile("host/cache/"+NonMergedItem+"/index.json", []byte(stale)); err != nil {
+		t.Fatal(err)
+	}
+	c = &Client{Item: NonMergedItem, HTTP: &failMetadata{fa}, Cache: CacheDir("host/cache", NonMergedItem), Sleep: func(time.Duration) {}}
+	if _, err := c.Fetch(part("g.zip", "a.bin", a)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("moved zip, failed refresh: %v", err)
+	}
+	if err := c.LoadIndex(); err != nil {
+		t.Errorf("the failed refresh broke the archive: %v", err)
+	}
+}
+
+// failMetadata fails every full file-list download.
+type failMetadata struct{ inner *fakeArchive }
+
+func (f *failMetadata) Get(u string, h map[string]string) (Response, error) {
+	if strings.HasSuffix(u, "/metadata/"+NonMergedItem) {
+		return Response{Status: 503, Body: []byte("busy")}, nil
+	}
+	return f.inner.Get(u, h)
+}
+
+func TestChangedZipIsNotReadFromAnOldCache(t *testing.T) {
+	host(t)
+	a, b := []byte("AAAA"), []byte("BBBB")
+	fa := &fakeArchive{updated: 100, zips: map[string][]byte{"g.zip": makeZip(t, map[string][]byte{"a.bin": a})}}
+	newClient := func() *Client {
+		return &Client{Item: NonMergedItem, HTTP: fa, Cache: CacheDir("host/cache", NonMergedItem), WholeLimit: 1}
+	}
+	if _, err := newClient().Fetch(part("g.zip", "a.bin", a)); err != nil {
+		t.Fatal(err)
+	}
+	// the item now has a different g.zip; its saved tail must not be used
+	fa.zips["g.zip"] = makeZip(t, map[string][]byte{"a.bin": b, "padding.bin": bytes.Repeat([]byte("x"), 300)})
+	fa.updated = 200
+	if got, err := newClient().Fetch(part("g.zip", "a.bin", b)); err != nil || !bytes.Equal(got, b) {
+		t.Fatalf("changed zip: %q %v", got, err)
 	}
 }
 
@@ -416,6 +477,10 @@ func TestParseItems(t *testing.T) {
 }
 
 func TestChainKinds(t *testing.T) {
+	// the main source is merged, though its name doesn't say so
+	if got := strings.Join((Chain{{Item: DefaultItem}, {Item: NonMergedItem}}).Kinds(), ","); got != "merged,nonmerged" {
+		t.Errorf("default kinds %q", got)
+	}
 	n := &Client{Item: "mame-0.260-roms-non-merged"}
 	m := &Client{Item: "MAME_0.224_ROMs_merged"}
 	ch := Chain{n, m}

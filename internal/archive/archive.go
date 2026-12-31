@@ -181,6 +181,11 @@ func safe(name string) string {
 	return s
 }
 
+func zipCacheKey(dir, key string, e entry) string {
+	id := crc32.ChecksumIEEE([]byte(e.Path + "\x00" + strconv.FormatInt(e.Size, 10)))
+	return fmt.Sprintf("%s/%08x-%s", dir, id, safe(key))
+}
+
 func memberKey(zipName string, p mra.Part) string {
 	if p.HasCRC {
 		return "members/" + safe(strings.ToLower(zipName)) + "/" + fmt.Sprintf("%08x", p.CRC)
@@ -211,6 +216,11 @@ func (c *Client) loadIndex() error {
 				return nil
 			}
 			c.log("The file list of archive.org item %s has changed.", c.item())
+			if err := c.downloadIndex(); err != nil {
+				c.log("    warning: %v; using the saved file list", err)
+				c.index = idx
+			}
+			return nil
 		}
 	}
 	return c.downloadIndex()
@@ -244,9 +254,14 @@ func (c *Client) refreshIndex() bool {
 		return false
 	}
 	c.log("    %s has moved files; downloading its file list again...", c.item())
-	c.index, c.open, c.wholes = nil, nil, nil
-	c.indexErr = c.downloadIndex()
-	return c.indexErr == nil
+	old := c.index
+	if err := c.downloadIndex(); err != nil {
+		c.log("    warning: %v; keeping the saved file list", err)
+		c.index, c.indexFresh = old, true
+		return false
+	}
+	c.open, c.wholes = nil, nil
+	return true
 }
 
 func (c *Client) downloadIndex() error {
@@ -381,7 +396,9 @@ func (c *Client) Fetch(p mra.Part) ([]byte, error) {
 }
 
 // errGone is a zip the cached file list names that archive.org no longer has.
-var errGone = errors.New("no longer there")
+// It is ErrNotFound, so the next archive is tried when the refreshed file
+// list doesn't help.
+var errGone = fmt.Errorf("no longer there: %w", ErrNotFound)
 
 func (c *Client) fetchAny(p mra.Part) ([]byte, error) {
 	dir, file, ok := strings.Cut(p.Name, "/")
@@ -526,10 +543,17 @@ func (c *Client) wholeLimit() int64 {
 	case c.WholeLimit > 0:
 		return c.WholeLimit
 	case c.isMain() || c.nonMerged():
-		return max(c.maxResponse()-responseMargin, smallZip)
+		return c.safeResponse()
 	default:
-		return smallZip
+		return min(smallZip, c.safeResponse())
 	}
+}
+
+// safeResponse is the biggest response asked for: the host's limit less a
+// margin (at most half of it), so a low limit is never exceeded.
+func (c *Client) safeResponse() int64 {
+	m := c.maxResponse()
+	return max(m-responseMargin, m/2)
 }
 
 func (c *Client) maxResponse() int64 {
@@ -565,7 +589,7 @@ func (c *Client) wholeZip(zipName string, size int64) (*wholeZip, error) {
 			return w, nil
 		}
 	}
-	cacheKey := "zips/" + safe(key)
+	cacheKey := zipCacheKey("zips", key, c.index[key])
 	b, cached := c.cacheRead(cacheKey)
 	if !cached || int64(len(b)) != size {
 		cached = false
@@ -661,6 +685,9 @@ func (ch Chain) Kinds() []string {
 	out := make([]string, len(ch))
 	for i, c := range ch {
 		out[i] = mra.NormalizeSetKind(c.item())
+		if c.isMain() {
+			out[i] = "merged"
+		}
 	}
 	return out
 }
