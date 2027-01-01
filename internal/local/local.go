@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"strings"
@@ -30,8 +31,10 @@ type Dir struct {
 
 	Hits int
 
-	zips map[string]string // lower-case zip name → path
-	open []*openZip        // most recently used first
+	zips    map[string]string // lower-case zip name → path
+	direct  bool              // cant get directory listing. zips are opened by name in it
+	missing map[string]bool   // zips not there, in direct mode
+	open    []*openZip        // most recently used first
 }
 
 type openZip struct {
@@ -51,8 +54,27 @@ func (d *Dir) index() {
 		return
 	}
 	d.zips = map[string]string{}
+	// bug with windows network shares
+	if _, err := wfs.ReadDir(d.Root); err != nil {
+		d.direct, d.missing = true, map[string]bool{}
+		d.log("    warning: could not list your MAME folder (%v); looking for each zip in it by name instead, "+
+			"so pick the folder that holds the zips themselves", err)
+		return
+	}
 	d.walk(d.Root, 0)
 	d.log("Found %d zip(s) in your MAME folder.", len(d.zips))
+}
+
+func (d *Dir) lookup(zipName string) (string, bool) {
+	key := strings.ToLower(zipName)
+	if !d.direct {
+		p, ok := d.zips[key]
+		return p, ok
+	}
+	if d.missing[key] || zipName == "" || strings.ContainsAny(zipName, `/\`) || strings.HasPrefix(zipName, ".") {
+		return "", false
+	}
+	return d.Root + "/" + zipName, true
 }
 
 func (d *Dir) walk(dir string, depth int) {
@@ -92,11 +114,15 @@ func (d *Dir) Fetch(p mra.Part) ([]byte, error) {
 		zips = append([]string{dir + ".zip"}, zips...)
 	}
 	for _, z := range zips {
-		zp, ok := d.zips[strings.ToLower(z)]
+		zp, ok := d.lookup(z)
 		if !ok {
 			continue
 		}
 		zr, err := d.reader(zp)
+		if d.direct && errors.Is(err, fs.ErrNotExist) {
+			d.missing[strings.ToLower(z)] = true
+			continue
+		}
 		if err != nil {
 			d.log("    warning: could not read %s: %v", zp, err)
 			continue

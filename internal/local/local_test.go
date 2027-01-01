@@ -94,6 +94,44 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+// A folder that can't be listed, like a Windows network share under wasmtime,
+// still has its zips opened by name.
+func TestUnlistableFolderOpensZipsByName(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(wfs.Mount("mame", dir))
+	writeZip(t, filepath.Join(dir, "game.zip"), map[string]string{"a.bin": "AAAA"})
+	writeZip(t, filepath.Join(dir, "merged.zip"), map[string]string{"clone/c.bin": "CCCC"})
+	writeZip(t, filepath.Join(dir, "roms", "sub.zip"), map[string]string{"s.bin": "SSSS"})
+	if err := os.Chmod(dir, 0o300); err != nil { // no read: listing fails, opening by name works
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if _, err := wfs.ReadDir("mame"); err == nil {
+		t.Skip("the folder can still be listed (running as root?)")
+	}
+
+	var logs []string
+	d := &Dir{Root: "mame", Log: func(s string) { logs = append(logs, s) }}
+	defer d.Close()
+	if b, err := d.Fetch(part([]string{"missing.zip", "game.zip"}, "a.bin", "AAAA")); err != nil || string(b) != "AAAA" {
+		t.Fatalf("by name: %q %v", b, err)
+	}
+	c := part([]string{"clone.zip"}, "merged/c.bin", "CCCC")
+	if b, err := d.Fetch(c); err != nil || string(b) != "CCCC" {
+		t.Fatalf("merged name: %q %v", b, err)
+	}
+	// subfolders can't be searched
+	if _, err := d.Fetch(part([]string{"sub.zip"}, "s.bin", "SSSS")); !errors.Is(err, build.ErrNotFound) {
+		t.Fatalf("zip in a subfolder: %v", err)
+	}
+	if _, err := d.Fetch(part([]string{"../game.zip"}, "a.bin", "AAAA")); !errors.Is(err, build.ErrNotFound) {
+		t.Fatalf("path in a zip name: %v", err)
+	}
+	if n := strings.Count(strings.Join(logs, "\n"), "warning"); n != 1 {
+		t.Errorf("want one warning, got %d: %q", n, logs)
+	}
+}
+
 func TestBrokenZipIsSkipped(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(wfs.Mount("mame", dir))
